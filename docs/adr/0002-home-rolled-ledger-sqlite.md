@@ -1,0 +1,5 @@
+# Durable execution is a home-rolled ledger on SQLite, not Temporal or Postgres
+
+The ledger and its idempotency key are the thing being demonstrated: a `UNIQUE(idempotency_key)` constraint written *pending* before the side-effect call and holding a receipt after is what actually stops a double refund. A durable-execution framework would hide exactly the mechanism the portfolio is meant to show, and add a server to every clone. SQLite in WAL mode gives the same guarantee in a single file, so durability is hand-rolled over a `Store` port.
+
+**Considered Options**: Temporal (real durable execution, but hides the ledger and adds a cluster to `docker compose up`); Postgres + outbox table (more production-realistic, but one more container and no new lesson); a workflow library's checkpointer (framework lock-in, opaque message log). **Consequences**: single-writer, which is fine at demo and eval scale; the `Store` port keeps a Postgres swap as later work; crash-resume has to be written and tested by hand, which is the point.

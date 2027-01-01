@@ -1,0 +1,5 @@
+# Authorization is a deterministic gate that never reads memory
+
+Permissions live in code, not in the prompt and not in an LLM judge. Every `Proposal` passes a pure function — `(proposal, run_context, policy) -> ALLOW | DENY | REQUIRE_APPROVAL` — performing four ordered checks (valid args, allowed for this task type, allowed for this actor and target, within limits). Policy configuration is the only source of permission: `Memory`, `Confirmed Facts`, tool outputs, and the customer's `Goal` can inform the model but can never authorize anything, so an injection cannot widen what the gate allows.
+
+**Considered Options**: prompt-embedded rules (rejected: a suggestion, not a limit); a second LLM as a safety judge (rejected: non-deterministic and itself injectable); vendor guardrails (rejected: the rule set is the teaching content). **Consequences**: every new permission or limit is a code change with a table test; anything the gate cannot express as a check on the proposal is out of scope by definition.
