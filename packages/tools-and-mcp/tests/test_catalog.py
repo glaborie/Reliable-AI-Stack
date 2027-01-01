@@ -18,8 +18,12 @@ def test_tool_catalog_is_single_source_of_schemas_descriptions_and_credentials()
     assert WRITE_TOOLS == frozenset({"issue_refund", "remember_fact"})
     schemas = tool_schemas(TOOL_NAMES)
     assert [schema.name for schema in schemas] == list(TOOL_NAMES)
-    for spec in TOOL_SPECS.values():
+    for name, spec in TOOL_SPECS.items():
         assert spec.description
+        assert "Use" in spec.description, name
+        assert any(
+            hint in spec.description.lower() for hint in ("not", "never", "prefer")
+        ), name
         assert spec.args_model.model_json_schema()["type"] == "object"
     assert tool_credential("lookup_order") == "orders:read"
     assert tool_credential("list_payments") == "payments:read"

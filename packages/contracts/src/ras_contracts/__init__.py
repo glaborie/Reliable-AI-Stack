@@ -146,6 +146,8 @@ class Usage(ContractModel):
 class Message(ContractModel):
     role: Literal["system", "user", "assistant", "tool"]
     content: str
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
 
 
 class ToolSchema(ContractModel):

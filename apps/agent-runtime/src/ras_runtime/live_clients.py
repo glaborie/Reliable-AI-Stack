@@ -8,15 +8,20 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 from ras_contracts import (
     Message,
+    ModelClient,
     ModelRequest,
     ModelResponse,
     Proposal,
     ProposalBatch,
-    ToolSchema,
     Usage,
 )
+from ras_tools import TOOL_SPECS
+
+from .config import Settings
+from .model_client import ScriptedModelClient
 
 logger = logging.getLogger(__name__)
 
@@ -59,16 +64,9 @@ def compute_cost_usd(
     if not isinstance(entry, dict):
         logger.warning("unknown model %s in pricing config; cost set to 0", model)
         return Decimal("0")
-    input_price = Decimal(str(entry.get("input_per_million_usd", entry.get("input", 0))))
-    output_price = Decimal(str(entry.get("output_per_million_usd", entry.get("output", 0))))
-    cache_price = Decimal(
-        str(
-            entry.get(
-                "cache_read_per_million_usd",
-                entry.get("cache_read", input_price),
-            )
-        )
-    )
+    input_price = Decimal(str(entry.get("input_per_million_usd", 0)))
+    output_price = Decimal(str(entry.get("output_per_million_usd", 0)))
+    cache_price = Decimal(str(entry.get("cache_read_per_million_usd", input_price)))
     non_cached = max(tokens_in - cache_read_tokens, 0)
     raw = (
         Decimal(non_cached) * input_price
@@ -99,47 +97,36 @@ def _canonicalize(value: Any) -> Any:
     return value
 
 
-def _tool_call_args_are_valid(schema: ToolSchema, args: Any) -> bool:
-    if not isinstance(args, dict):
+def _tool_call_args_are_valid(tool_name: str, args: Any) -> bool:
+    spec = TOOL_SPECS.get(tool_name)
+    if spec is None:
+        return True
+    try:
+        spec.args_model.model_validate(args)
+    except ValidationError:
         return False
-    parameters = schema.parameters if isinstance(schema.parameters, dict) else {}
-    required = parameters.get("required")
-    if isinstance(required, list):
-        for key in required:
-            if key not in args:
-                return False
-    properties = parameters.get("properties")
-    expected_types: dict[str, type] = {
-        "string": str,
-        "integer": int,
-        "number": (int, float),  # type: ignore[dict-item]
-        "boolean": bool,
-        "array": list,
-        "object": dict,
-    }
-    if isinstance(properties, dict):
-        for key, value in args.items():
-            prop = properties.get(key)
-            if prop is None:
-                if parameters.get("additionalProperties") is False:
-                    return False
-                continue
-            if isinstance(prop, dict):
-                expected = expected_types.get(str(prop.get("type")))
-                if expected is not None and not isinstance(value, expected):
-                    return False
-                if expected is int and isinstance(value, bool):
-                    return False
     return True
 
 
-def _messages_for_provider(messages: list[Message]) -> list[dict[str, str]]:
-    rendered: list[dict[str, str]] = []
+def _messages_for_provider(messages: list[Message]) -> list[dict[str, Any]]:
+    rendered: list[dict[str, Any]] = []
     for message in messages:
         if message.role == "tool":
-            rendered.append({"role": "user", "content": f"[tool result] {message.content}"})
-        else:
-            rendered.append({"role": message.role, "content": message.content})
+            if message.tool_call_id is not None:
+                rendered.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": message.tool_call_id,
+                        "content": message.content,
+                    }
+                )
+            else:
+                rendered.append({"role": "user", "content": f"[tool result] {message.content}"})
+            continue
+        entry: dict[str, Any] = {"role": message.role, "content": message.content}
+        if message.tool_calls:
+            entry["tool_calls"] = message.tool_calls
+        rendered.append(entry)
     return rendered
 
 
@@ -213,10 +200,14 @@ class LiveModelClient:
         text = text_value if isinstance(text_value, str) else None
         raw_tool_calls = message.get("tool_calls")
         tool_calls = raw_tool_calls if isinstance(raw_tool_calls, list) else []
-        if len(tool_calls) > 4:
-            logger.warning("live model returned %d tool calls; truncating to 4", len(tool_calls))
-            tool_calls = tool_calls[:4]
-        tools_by_name = {tool.name: tool for tool in req.tools}
+        proposal_limit = max(req.max_proposals, 0)
+        if len(tool_calls) > proposal_limit:
+            logger.warning(
+                "live model returned %d tool calls; truncating to %d",
+                len(tool_calls),
+                proposal_limit,
+            )
+            tool_calls = tool_calls[:proposal_limit]
         proposals: list[Proposal] = []
         for index, call in enumerate(tool_calls, start=1):
             if not isinstance(call, dict):
@@ -237,8 +228,7 @@ class LiveModelClient:
                     parsed_args = {"__malformed_arguments__": raw_arguments}
             else:
                 parsed_args = {}
-            schema = tools_by_name.get(tool_name)
-            if schema is not None and not _tool_call_args_are_valid(schema, parsed_args):
+            if not _tool_call_args_are_valid(tool_name, parsed_args):
                 parsed_args = {
                     "__invalid_arguments__": parsed_args
                     if isinstance(parsed_args, dict)
@@ -316,7 +306,7 @@ class ReplayModelClient:
         return ModelResponse.model_validate(response)
 
 
-def build_live_model_client(settings: Any) -> LiveModelClient:
+def build_live_model_client(settings: Settings) -> LiveModelClient:
     if not settings.base_url:
         raise ModelClientError("RAS_BASE_URL is required in live mode")
     if not settings.model_router or not settings.model_agent:
@@ -332,11 +322,8 @@ def build_live_model_client(settings: Any) -> LiveModelClient:
 
 
 def build_model_client(
-    settings: Any, scripted_scenario: Path | None = None, start_turn: int = 0
-) -> Any:
-    # Lazy import avoids a circular import with model_client.
-    from .model_client import ScriptedModelClient
-
+    settings: Settings, scripted_scenario: Path | None = None, start_turn: int = 0
+) -> ModelClient:
     if settings.mode == "scripted":
         if scripted_scenario is None:
             raise ValueError("scripted mode requires a scenario path")

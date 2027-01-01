@@ -181,9 +181,33 @@ class ContextBuilder:
                     dynamic_messages.append(Message(role="user", content=NUDGE_MESSAGE))
                 continue
             batch = ProposalBatch(proposals=turn.proposals)
-            dynamic_messages.append(Message(role="assistant", content=batch.model_dump_json()))
+            dynamic_messages.append(
+                Message(
+                    role="assistant",
+                    content=batch.model_dump_json(),
+                    tool_calls=[
+                        {
+                            "id": proposal.id,
+                            "type": "function",
+                            "function": {
+                                "name": proposal.tool,
+                                "arguments": json.dumps(
+                                    proposal.args, sort_keys=True, separators=(",", ":")
+                                ),
+                            },
+                        }
+                        for proposal in turn.proposals
+                    ],
+                )
+            )
             for result in turn.results:
-                dynamic_messages.append(Message(role="tool", content=truncate_tool_payload(result)))
+                dynamic_messages.append(
+                    Message(
+                        role="tool",
+                        content=truncate_tool_payload(result),
+                        tool_call_id=result.proposal_id,
+                    )
+                )
         all_messages = prefix_messages + dynamic_messages
         context_tokens = estimate_tool_payload_tokens(
             json.dumps(
