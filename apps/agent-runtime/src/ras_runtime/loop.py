@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
 
 import httpx
 from pydantic import ValidationError
@@ -27,11 +27,17 @@ from .config import Settings
 from .store import StepRecord, Store
 
 MAX_PROPOSALS_PER_BATCH = 4
+MAX_LIST_ITEMS = 20
+WRITE_TOOLS = frozenset({"issue_refund", "remember_fact"})
+
+ORDER_FIELDS = ("order_id", "customer_id", "status", "items_summary", "total_cents", "created_at")
+PAYMENT_FIELDS = ("payment_id", "amount_cents", "status", "refunded_cents")
 
 INSTRUCTIONS = (
     "You are a customer-service agent. Propose at most four tool calls per turn. "
-    "Read-only tools are executable in this slice. Call finish with a summary and "
-    "actions_taken when you are done."
+    "Read-only tools may be proposed together in one batch. A write tool must be "
+    "proposed alone in a batch. Call finish with a summary and actions_taken when "
+    "you are done."
 )
 
 
@@ -39,13 +45,28 @@ class LookupOrderArgs(ContractModel):
     order_id: str
 
 
+class ListPaymentsArgs(ContractModel):
+    order_id: str
+
+
+class GetRefundPolicyArgs(ContractModel):
+    pass
+
+
 _ARGS_MODELS: dict[str, type[ContractModel]] = {
     "lookup_order": LookupOrderArgs,
+    "list_payments": ListPaymentsArgs,
+    "get_refund_policy": GetRefundPolicyArgs,
     "finish": FinishArgs,
 }
 
 _TOOL_DESCRIPTIONS = {
     "lookup_order": "Look up an order's identity and status by order_id. Does not list payments.",
+    "list_payments": (
+        "List the payments for an order by order_id, with amounts and refunded cents. "
+        "Does not look up order status."
+    ),
+    "get_refund_policy": "Return the current refund policy text. Takes no arguments.",
     "finish": "End the run with a summary and the actions taken.",
 }
 
@@ -132,19 +153,32 @@ class AgentLoop:
                     Message(role="assistant", content=response.batch.model_dump_json())
                 )
 
+                proposals = list(response.batch.proposals)
                 results: list[ToolResult] = []
                 stop_reason: StopReason | None = None
-                for proposal in response.batch.proposals:
-                    key = (proposal.tool, json.dumps(proposal.args, sort_keys=True, default=str))
-                    if key in seen:
-                        stop_reason = StopReason.stuck_loop
-                        break
-                    seen.add(key)
-                    result, proposal_stop = await self._act(proposal)
-                    results.append(result)
-                    if proposal_stop is not None:
-                        stop_reason = proposal_stop
-                        break
+                batch_error = self._validate_batch(proposals)
+                if batch_error is not None:
+                    results = batch_error
+                else:
+                    runnable: list[Proposal] = []
+                    for proposal in proposals:
+                        key = (
+                            proposal.tool,
+                            json.dumps(proposal.args, sort_keys=True, default=str),
+                        )
+                        if key in seen:
+                            stop_reason = StopReason.stuck_loop
+                            break
+                        seen.add(key)
+                        runnable.append(proposal)
+                    if runnable:
+                        outcomes = await asyncio.gather(
+                            *(self._act(proposal) for proposal in runnable)
+                        )
+                        for result, proposal_stop in outcomes:
+                            results.append(result)
+                            if proposal_stop is not None and stop_reason is None:
+                                stop_reason = proposal_stop
 
                 for result in results:
                     dynamic_messages.append(Message(role="tool", content=result.model_dump_json()))
@@ -154,7 +188,7 @@ class AgentLoop:
                     step_no=len(steps) + 1,
                     ctx_hash=_hash_messages(prefix_messages + dynamic_messages),
                     prefix_hash=prefix_hash,
-                    proposals=list(response.batch.proposals),
+                    proposals=proposals,
                     results=results,
                     tokens_in=response.usage.tokens_in,
                     tokens_out=response.usage.tokens_out,
@@ -166,7 +200,7 @@ class AgentLoop:
 
                 if stop_reason is not None:
                     return RunResult(run_id, request_id, stop_reason, steps)
-                if not response.batch.proposals:
+                if not proposals:
                     dynamic_messages.append(
                         Message(
                             role="user",
@@ -175,6 +209,31 @@ class AgentLoop:
                     )
         except Exception as exc:
             return RunResult(run_id, request_id, StopReason.error, steps, str(exc))
+
+    @staticmethod
+    def _validate_batch(proposals: list[Proposal]) -> list[ToolResult] | None:
+        if len(proposals) > MAX_PROPOSALS_PER_BATCH:
+            return [
+                _error(
+                    proposal,
+                    "too_many_proposals",
+                    f"A batch may contain at most {MAX_PROPOSALS_PER_BATCH} proposals; "
+                    f"got {len(proposals)}.",
+                    f"Propose at most {MAX_PROPOSALS_PER_BATCH} tools in one batch.",
+                )
+                for proposal in proposals
+            ]
+        if len(proposals) > 1 and any(p.tool in WRITE_TOOLS for p in proposals):
+            return [
+                _error(
+                    proposal,
+                    "write_batch_rejected",
+                    "A write proposal must be alone in a batch; nothing was executed.",
+                    "Propose the write tool by itself, or propose read tools without the write.",
+                )
+                for proposal in proposals
+            ]
+        return None
 
     async def _act(self, proposal: Proposal) -> tuple[ToolResult, StopReason | None]:
         args_model = _ARGS_MODELS.get(proposal.tool)
@@ -209,28 +268,80 @@ class AgentLoop:
                 data=args.model_dump(),
             )
             return result, StopReason.completed
+        if isinstance(args, LookupOrderArgs):
+            return await self._lookup_order(proposal, args), None
+        if isinstance(args, ListPaymentsArgs):
+            return await self._list_payments(proposal, args), None
+        assert isinstance(args, GetRefundPolicyArgs)
+        return await self._get_refund_policy(proposal), None
 
-        assert isinstance(args, LookupOrderArgs)
+    async def _lookup_order(self, proposal: Proposal, args: LookupOrderArgs) -> ToolResult:
         try:
-            data: dict[str, Any] = await self._commerce.lookup_order(args.order_id)
+            raw = await self._commerce.lookup_order(args.order_id)
         except OrderNotFound as exc:
-            return (
-                _error(
-                    proposal,
-                    "not_found",
-                    str(exc),
-                    "Check the order id against the customer's email or ask the customer.",
-                ),
-                None,
+            return _error(
+                proposal,
+                "not_found",
+                str(exc),
+                "Check the order id against the customer's email or ask the customer.",
             )
         except (CommerceError, httpx.HTTPError) as exc:
-            return (
-                _error(
-                    proposal,
-                    "tool_error",
-                    f"lookup_order failed: {exc}",
-                    "Retry the same read once.",
-                ),
-                None,
+            return _error(
+                proposal, "tool_error", f"lookup_order failed: {exc}", "Retry the same read once."
             )
-        return ToolResult(proposal_id=proposal.id, tool="lookup_order", ok=True, data=data), None
+        data = {field: raw[field] for field in ORDER_FIELDS if field in raw}
+        return ToolResult(proposal_id=proposal.id, tool="lookup_order", ok=True, data=data)
+
+    async def _list_payments(self, proposal: Proposal, args: ListPaymentsArgs) -> ToolResult:
+        try:
+            raw_payments = await self._commerce.list_payments(args.order_id)
+        except OrderNotFound as exc:
+            return _error(
+                proposal,
+                "not_found",
+                str(exc),
+                "Check the order id against the customer's email or ask the customer.",
+            )
+        except (CommerceError, httpx.HTTPError) as exc:
+            return _error(
+                proposal,
+                "tool_error",
+                f"list_payments failed: {exc}",
+                "Retry the same read once.",
+            )
+        total = len(raw_payments)
+        truncated = total > MAX_LIST_ITEMS
+        payments = [
+            {field: payment[field] for field in PAYMENT_FIELDS if field in payment}
+            for payment in raw_payments[:MAX_LIST_ITEMS]
+        ]
+        data = {
+            "order_id": args.order_id,
+            "payments": payments,
+            "truncated": truncated,
+            "total": total,
+        }
+        return ToolResult(
+            proposal_id=proposal.id,
+            tool="list_payments",
+            ok=True,
+            data=data,
+            truncated=truncated,
+            total_items=total,
+        )
+
+    async def _get_refund_policy(self, proposal: Proposal) -> ToolResult:
+        try:
+            raw = await self._commerce.get_refund_policy()
+        except (CommerceError, httpx.HTTPError) as exc:
+            return _error(
+                proposal,
+                "tool_error",
+                f"get_refund_policy failed: {exc}",
+                "Retry the same read once.",
+            )
+        data = {
+            "policy_version": raw.get("policy_version", raw.get("version", "v3")),
+            "text": raw.get("text", ""),
+        }
+        return ToolResult(proposal_id=proposal.id, tool="get_refund_policy", ok=True, data=data)

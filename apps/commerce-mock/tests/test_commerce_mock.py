@@ -105,7 +105,7 @@ def test_seeding_is_deterministic(tmp_path: Path) -> None:
         with sqlite3.connect(db) as connection:
             return connection.execute(
                 "SELECT payment_id, order_id, amount_cents, status, refunded_cents "
-                "FROM payments ORDER BY payment_id"
+                "FROM payments WHERE order_id = 'ord_4471' ORDER BY payment_id"
             ).fetchall()
 
     assert rows(first) == rows(second)
@@ -113,3 +113,37 @@ def test_seeding_is_deterministic(tmp_path: Path) -> None:
         ("pay_4471_a", "ord_4471", 4000, "captured", 0),
         ("pay_4471_b", "ord_4471", 4000, "captured", 0),
     ]
+
+
+def test_seed_contains_all_six_orders_and_policy(tmp_path: Path) -> None:
+    db = tmp_path / "commerce.db"
+    seed_database(db)
+    with sqlite3.connect(db) as connection:
+        orders = connection.execute(
+            "SELECT order_id, customer_id, status FROM orders ORDER BY order_id"
+        ).fetchall()
+        payment_counts = connection.execute(
+            "SELECT order_id, COUNT(*) FROM payments GROUP BY order_id ORDER BY order_id"
+        ).fetchall()
+        policy = connection.execute("SELECT version, text FROM policy").fetchone()
+
+    assert orders == [
+        ("ord_4471", "cus_1042", "paid"),
+        ("ord_4472", "cus_1042", "paid"),
+        ("ord_4473", "cus_1042", "paid"),
+        ("ord_4474", "cus_2033", "paid"),
+        ("ord_4475", "cus_1042", "payment_failed"),
+        ("ord_4476", "cus_1042", "paid"),
+    ]
+    assert payment_counts == [
+        ("ord_4471", 2),
+        ("ord_4472", 1),
+        ("ord_4473", 1),
+        ("ord_4474", 1),
+        ("ord_4475", 1),
+        ("ord_4476", 25),
+    ]
+    assert policy == (
+        "v3",
+        "Refund the duplicate payment in full. No partial refunds. Refund limit: $100 per request.",
+    )

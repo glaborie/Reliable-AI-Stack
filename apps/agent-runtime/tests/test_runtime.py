@@ -45,6 +45,24 @@ class InMemoryCommerce:
             raise OrderNotFound(f"No order `{order_id}`.")
         return self._orders[order_id]
 
+    async def list_payments(self, order_id: str) -> list[dict[str, Any]]:
+        if order_id not in self._orders:
+            raise OrderNotFound(f"No order `{order_id}`.")
+        return [
+            {
+                "payment_id": "pay_4471_a",
+                "amount_cents": 4000,
+                "status": "captured",
+                "refunded_cents": 0,
+            },
+            {
+                "payment_id": "pay_4471_b",
+                "amount_cents": 4000,
+                "status": "captured",
+                "refunded_cents": 0,
+            },
+        ]
+
     async def get_shipping_status(self, order_id: str) -> dict[str, Any]:
         return {
             "order_id": order_id,
@@ -146,13 +164,38 @@ async def test_featured_read_only_run_completes_in_memory() -> None:
     assert any('"ord_4471"' in message.content for message in model.requests[1].dynamic_messages)
 
 
-async def test_invalid_proposal_returns_instructional_error_then_finishes() -> None:
-    proposals = [
-        Proposal(id="p1", tool="issue_refund", args={"payment_id": "pay_4471_b"}),
-        Proposal(id="p2", tool="finish", args={"summary": "cannot write", "actions_taken": []}),
-    ]
+async def test_invalid_proposal_returns_instructional_error_then_finishes(
+    tmp_path: Path,
+) -> None:
+    scenario = tmp_path / "unknown_tool.json"
+    scenario.write_text(
+        json.dumps(
+            {
+                "turns": [
+                    {
+                        "proposals": [
+                            {
+                                "id": "p1",
+                                "tool": "issue_refund",
+                                "args": {"payment_id": "pay_4471_b"},
+                            }
+                        ]
+                    },
+                    {
+                        "proposals": [
+                            {
+                                "id": "p2",
+                                "tool": "finish",
+                                "args": {"summary": "cannot write", "actions_taken": []},
+                            }
+                        ]
+                    },
+                ]
+            }
+        )
+    )
     commerce = InMemoryCommerce({"ord_4471": ORDER})
-    loop = AgentLoop(SingleTurnClient(proposals), commerce, InMemoryStore(), Settings())
+    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStore(), Settings())
 
     result = await loop.run("req_demo_0001", "cus_1042", GOAL)
 
@@ -193,6 +236,9 @@ def test_cli_run_reaches_completed(monkeypatch: pytest.MonkeyPatch) -> None:
 
         async def get_refund_policy(self) -> dict[str, Any]:
             return {"version": "v3", "text": "refund policy"}
+
+        async def list_payments(self, order_id: str) -> list[dict[str, Any]]:
+            return []
 
     monkeypatch.setattr(cli_module, "HTTPCommerceClient", lambda base_url: FakeCommerce())
     result = CliRunner().invoke(
