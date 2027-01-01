@@ -51,11 +51,16 @@ async def run_demo() -> None:
                 service = RequestService(model, commerce, InMemoryStore(), Settings())
                 outcome = await service.handle(request_id, "cus_1042", goal)
                 answer = f" answer={outcome.answer!r}" if outcome.answer else ""
+                stop_label = (
+                    outcome.stop_reason.value
+                    if outcome.stop_reason is not None
+                    else "awaiting_approval"
+                )
                 print(
                     f"{request_id:<16} branch={outcome.route.branch.value:<14} "
                     f"task_type={outcome.route.task_type.value:<16} "
                     f"agent_ran={'yes' if outcome.agent_ran else 'no':<3} "
-                    f"model_calls={model.calls} stop_reason={outcome.stop_reason.value}"
+                    f"model_calls={model.calls} stop_reason={stop_label}"
                     f"{answer}"
                 )
 

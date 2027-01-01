@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import httpx
 from ras_contracts import (
+    ApprovalRequest,
     Message,
     ModelClient,
     ModelRequest,
@@ -39,10 +40,11 @@ def extract_order_id(goal: str) -> str | None:
 class Outcome:
     request_id: str
     route: Route
-    stop_reason: StopReason
+    stop_reason: StopReason | None
     answer: str | None = None
     run: RunResult | None = None
     detail: str | None = None
+    awaiting_approval: ApprovalRequest | None = None
 
     @property
     def agent_ran(self) -> bool:
@@ -63,7 +65,9 @@ class RequestService:
         self._commerce = commerce
         self._settings = settings
         self._router = Router(model_client, settings, sink)
-        self._loop = AgentLoop(model_client, commerce, store, settings, human_answer=human_answer)
+        self._loop = AgentLoop(
+            model_client, commerce, store, settings, human_answer=human_answer, sink=sink
+        )
 
     async def handle(self, request_id: str, actor_id: str, goal: str) -> Outcome:
         route = await self._router.route(goal)
@@ -80,8 +84,17 @@ class RequestService:
         if route.branch == RouteBranch.fixed_workflow:
             answer = await self._fixed_workflow(route.task_type, goal)
             return Outcome(request_id, route, StopReason.completed, answer=answer)
-        run = await self._loop.run(request_id, actor_id, goal)
-        return Outcome(request_id, route, run.stop_reason, run=run, detail=run.detail)
+        run = await self._loop.run(
+            request_id, actor_id, goal, branch=route.branch, task_type=route.task_type
+        )
+        return Outcome(
+            request_id,
+            route,
+            run.stop_reason,
+            run=run,
+            detail=run.detail,
+            awaiting_approval=run.awaiting_approval,
+        )
 
     async def _direct_answer(self, goal: str) -> str:
         policy = await self._commerce.get_refund_policy()
