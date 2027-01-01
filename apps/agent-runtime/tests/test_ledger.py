@@ -388,6 +388,7 @@ def test_forged_approval_hash_and_changed_args_require_new_approval() -> None:
             refunded_cents=0,
         ),
         now=NOW,
+        scoped_credentials=("orders:read", "payments:read", "refunds:write"),
     )
     config = PolicyConfig()
 

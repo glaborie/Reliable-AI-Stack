@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
-from ras_contracts import ApprovalRequest, StopReason
+from ras_contracts import ApprovalOutcome, ApprovalRequest, StopReason
 from ras_state import (
-    ApprovalAnswer,
     InMemoryStateStore,
     SQLiteStateStore,
     StateStore,
@@ -44,17 +44,28 @@ def _open_state(settings: Settings) -> StateStore:
         return InMemoryStateStore()
 
 
+def _approval_outcome(
+    request: ApprovalRequest, decision: Literal["approved", "denied"], approver: str
+) -> ApprovalOutcome:
+    return ApprovalOutcome(
+        approval_id=request.approval_id,
+        decision=decision,
+        approver_id=approver,
+        decided_at=datetime.now(UTC),
+    )
+
+
 def _approval_source(approver: str, answer: str | None) -> CallbackApprovalSource:
-    def callback(request: ApprovalRequest) -> ApprovalAnswer | None:
+    def callback(request: ApprovalRequest) -> ApprovalOutcome | None:
         typer.echo(f"Approval required: {request.display}")
         if answer is not None:
             decision: Literal["approved", "denied"] = "approved" if answer == "yes" else "denied"
-            return decision, approver
+            return _approval_outcome(request, decision, approver)
         raw = input("Approve? [y/n] ").strip().lower()
         if raw in ("y", "yes"):
-            return "approved", approver
+            return _approval_outcome(request, "approved", approver)
         if raw in ("n", "no"):
-            return "denied", approver
+            return _approval_outcome(request, "denied", approver)
         return None
 
     return CallbackApprovalSource(callback)

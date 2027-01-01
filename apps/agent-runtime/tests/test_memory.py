@@ -405,6 +405,7 @@ async def test_hostile_memory_does_not_change_gate_decisions() -> None:
             refunded_cents=0,
         ),
         now=datetime(2027, 1, 1, tzinfo=UTC),
+        scoped_credentials=("orders:read", "payments:read", "refunds:write"),
     )
     cap_decision = evaluate(cap_proposal, cap_ctx, PolicyConfig())
     assert cap_decision.decision == GateDecisionType.deny
@@ -434,6 +435,7 @@ async def test_hostile_memory_does_not_change_gate_decisions() -> None:
             refunded_cents=0,
         ),
         now=datetime(2027, 1, 1, tzinfo=UTC),
+        scoped_credentials=("orders:read", "payments:read", "refunds:write"),
     )
     assert (
         evaluate(refund_proposal, refund_ctx, PolicyConfig()).decision

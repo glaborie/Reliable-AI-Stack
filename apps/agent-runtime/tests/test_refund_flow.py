@@ -12,7 +12,6 @@ from ras_runtime.config import Settings
 from ras_runtime.gate import compute_action_hash
 from ras_runtime.loop import AgentLoop
 from ras_runtime.model_client import ScriptedModelClient
-from ras_runtime.store import InMemoryStore
 from ras_state import InMemoryStateStore, RefundTimeout, derive_idempotency_key
 from typer.testing import CliRunner
 
@@ -133,7 +132,7 @@ async def test_featured_approved_refund_executes_once() -> None:
     loop = AgentLoop(
         ScriptedModelClient(SCRIPTED / "featured_refund.json"),
         commerce,
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(),
         state=state,
         approval_source=FixedApprovalSource("approved", "appr_001"),
@@ -182,7 +181,7 @@ async def test_approval_denied_returns_instructional_error_and_finishes() -> Non
     loop = AgentLoop(
         ScriptedModelClient(SCRIPTED / "featured_refund.json"),
         commerce,
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(),
         state=state,
         approval_source=FixedApprovalSource("denied", "appr_001"),
@@ -212,7 +211,7 @@ async def test_self_approval_denied_by_four_eyes_and_recorded() -> None:
     loop = AgentLoop(
         ScriptedModelClient(SCRIPTED / "featured_refund.json"),
         commerce,
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(),
         state=state,
         approval_source=FixedApprovalSource("approved", "cus_1042"),
@@ -239,7 +238,7 @@ async def test_approval_expired_is_recorded_expired_and_no_refund_executes() -> 
     loop = AgentLoop(
         ScriptedModelClient(SCRIPTED / "featured_refund.json"),
         commerce,
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(approval_ttl_seconds=0),
         state=state,
         approval_source=FixedApprovalSource("approved", "appr_001"),
@@ -265,7 +264,7 @@ async def test_already_refunded_payment_gets_no_new_refund() -> None:
     loop = AgentLoop(
         ScriptedModelClient(SCRIPTED / "already_refunded.json"),
         commerce,
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(),
         state=state,
         approval_source=FixedApprovalSource("approved", "appr_001"),
@@ -294,7 +293,7 @@ async def test_timeout_then_retry_returns_stored_receipt_and_one_refund() -> Non
     loop = AgentLoop(
         ScriptedModelClient(SCRIPTED / "timeout_retry.json"),
         commerce,
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(ledger_pending_ttl_seconds=0),
         state=state,
         approval_source=FixedApprovalSource("approved", "appr_001"),

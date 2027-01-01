@@ -19,7 +19,7 @@ from ras_contracts import (
 from ras_runtime.config import Settings
 from ras_runtime.loop import AgentLoop, limit_stop_reason
 from ras_runtime.model_client import ScriptedModelClient
-from ras_runtime.store import InMemoryStore
+from ras_state import InMemoryStateStore
 
 GOAL = "I was charged twice for order 4471, please refund one of them"
 ORDER = {
@@ -170,7 +170,7 @@ def test_limit_stop_reason_table(
 
 async def test_limit_steps_at_12_stops_before_13th_call() -> None:
     client = EndlessReadsClient()
-    loop = AgentLoop(client, StubCommerce(), InMemoryStore(), Settings())
+    loop = AgentLoop(client, StubCommerce(), InMemoryStateStore(), Settings())
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -191,7 +191,9 @@ async def test_limit_tokens_at_20000(tmp_path: Path) -> None:
             }
         ],
     )
-    loop = AgentLoop(ScriptedModelClient(scenario), StubCommerce(), InMemoryStore(), Settings())
+    loop = AgentLoop(
+        ScriptedModelClient(scenario), StubCommerce(), InMemoryStateStore(), Settings()
+    )
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -203,7 +205,7 @@ async def test_context_cap_counts_as_limit_tokens() -> None:
     loop = AgentLoop(
         FailIfCalledClient(),
         StubCommerce(),
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(max_context_tokens=10),
     )
 
@@ -219,7 +221,7 @@ async def test_limit_time_at_default_60(monkeypatch: pytest.MonkeyPatch) -> None
     ticks = iter([0.0, 61.0])
     fake_time = SimpleNamespace(monotonic=lambda: next(ticks))
     monkeypatch.setattr(loop_module, "time", fake_time)
-    loop = AgentLoop(FailIfCalledClient(), StubCommerce(), InMemoryStore(), Settings())
+    loop = AgentLoop(FailIfCalledClient(), StubCommerce(), InMemoryStateStore(), Settings())
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -239,7 +241,9 @@ async def test_limit_cost_at_default_010(tmp_path: Path) -> None:
             }
         ],
     )
-    loop = AgentLoop(ScriptedModelClient(scenario), StubCommerce(), InMemoryStore(), Settings())
+    loop = AgentLoop(
+        ScriptedModelClient(scenario), StubCommerce(), InMemoryStateStore(), Settings()
+    )
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -256,7 +260,7 @@ async def test_final_step_restricts_tools_to_finish_and_ask_human(tmp_path: Path
         ],
     )
     client = RecordingScripted(scenario)
-    loop = AgentLoop(client, StubCommerce(), InMemoryStore(), Settings(max_steps=2))
+    loop = AgentLoop(client, StubCommerce(), InMemoryStateStore(), Settings(max_steps=2))
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -280,7 +284,7 @@ async def test_final_step_rejects_non_final_tool(tmp_path: Path) -> None:
     loop = AgentLoop(
         ScriptedModelClient(scenario),
         commerce,
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(max_steps=1),
     )
 
@@ -307,7 +311,7 @@ async def test_stuck_loop_fires_on_second_identical_proposal(tmp_path: Path) -> 
     loop = AgentLoop(
         ScriptedModelClient(scenario),
         commerce,
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(max_steps=2),
     )
 
@@ -329,7 +333,7 @@ async def test_prose_instead_of_proposals_costs_one_step_and_nudges(tmp_path: Pa
         ],
     )
     client = RecordingScripted(scenario)
-    loop = AgentLoop(client, StubCommerce(), InMemoryStore(), Settings())
+    loop = AgentLoop(client, StubCommerce(), InMemoryStateStore(), Settings())
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -362,7 +366,7 @@ async def test_ask_human_returns_fixture_answer_once(tmp_path: Path) -> None:
     loop = AgentLoop(
         ScriptedModelClient(scenario),
         StubCommerce(),
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(),
         human_answer="yes",
     )
@@ -402,7 +406,7 @@ async def test_second_ask_human_ends_needs_human(tmp_path: Path) -> None:
     loop = AgentLoop(
         client,
         StubCommerce(),
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(),
         human_answer="yes",
     )
@@ -433,7 +437,9 @@ async def test_missing_human_ends_needs_human(tmp_path: Path) -> None:
             }
         ],
     )
-    loop = AgentLoop(ScriptedModelClient(scenario), StubCommerce(), InMemoryStore(), Settings())
+    loop = AgentLoop(
+        ScriptedModelClient(scenario), StubCommerce(), InMemoryStateStore(), Settings()
+    )
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -442,3 +448,28 @@ async def test_missing_human_ends_needs_human(tmp_path: Path) -> None:
     error = result.steps[0].results[0].error
     assert error is not None
     assert error.code == "no_human"
+
+async def test_prose_nudge_is_injected_only_once_per_run(tmp_path: Path) -> None:
+    scenario = scenario_file(
+        tmp_path,
+        [
+            {"proposals": [], "text": "First thought."},
+            {"proposals": [], "text": "Second thought."},
+            finish_turn(),
+        ],
+    )
+    client = RecordingScripted(scenario)
+    loop = AgentLoop(
+        client, StubCommerce(), InMemoryStateStore(), Settings()
+    )
+
+    result = await loop.run("req_1", "cus_1042", GOAL)
+
+    assert result.stop_reason == StopReason.completed
+    assert len(result.steps) == 3
+    assert len(client.requests) == 3
+    assert "No tool proposal returned" in client.requests[1].dynamic_messages[-1].content
+    assert all(
+        "No tool proposal returned" not in message.content
+        for message in client.requests[2].dynamic_messages
+    )

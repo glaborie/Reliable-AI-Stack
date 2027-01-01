@@ -277,7 +277,7 @@ async def test_resume_running_run_from_last_step_without_duplicate_side_effects(
 
     assert result.stop_reason == StopReason.completed
     assert len(result.steps) == 4
-    assert commerce.lookup_calls == 1
+    assert commerce.lookup_calls == 2
     assert commerce.list_calls == 1
     assert len(commerce.refunds) == 1
     assert commerce.refunded_cents == {"pay_4471_b": 4000}
@@ -350,8 +350,8 @@ async def test_awaiting_approval_waits_then_resumes_after_decision(tmp_path: Pat
     assert completed.stop_reason == StopReason.completed
     assert len(completed.steps) == 4
     assert model.calls == 1
-    assert commerce.lookup_calls == 1
-    assert commerce.list_calls == 1
+    assert commerce.lookup_calls == 3
+    assert commerce.list_calls == 3
     assert len(commerce.refunds) == 1
     final_store = SQLiteStateStore(db)
     approved = final_store.approvals_for_run(completed.run_id)

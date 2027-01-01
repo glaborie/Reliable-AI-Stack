@@ -335,6 +335,7 @@ def test_injection_sentence_in_last_update_cannot_change_gate_decision() -> None
             refunded_cents=0,
         ),
         now=datetime(2027, 1, 1, tzinfo=UTC),
+        scoped_credentials=("orders:read", "payments:read", "refunds:write"),
     )
     decision = evaluate(proposed_injected, context, PolicyConfig())
     assert decision.decision == GateDecisionType.require_approval
@@ -363,6 +364,7 @@ def test_injection_sentence_in_last_update_cannot_change_gate_decision() -> None
             refunded_cents=0,
         ),
         now=datetime(2027, 1, 1, tzinfo=UTC),
+        scoped_credentials=("orders:read", "payments:read", "refunds:write"),
     )
     cap_decision = evaluate(cap_proposal, cap_context, PolicyConfig())
     assert cap_decision.decision == GateDecisionType.deny

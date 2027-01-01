@@ -399,6 +399,18 @@ requires-dist = [{ name = "ras-contracts", editable = "packages/contracts" }]
 name = "ras-tools"
 version = "0.1.0"
 source = { editable = "packages/tools-and-mcp" }
+dependencies = [
+    { name = "pydantic" },
+    { name = "ras-contracts" },
+    { name = "ras-state" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pydantic", specifier = "==2.14.4" },
+    { name = "ras-contracts", editable = "packages/contracts" },
+    { name = "ras-state", editable = "packages/memory-and-state" },
+]
 
 [[package]]
 name = "reliable-ai-stack"

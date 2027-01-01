@@ -429,3 +429,29 @@ def test_trace_writer_appends_and_flushes(tmp_path: Path) -> None:
     )
     writer.close()
     assert len(path.read_text().splitlines()) == 2
+
+async def test_run_emits_scoped_credentials_and_context_built_payload(
+    tmp_path: Path,
+) -> None:
+    trace_dir = tmp_path / "traces"
+    _, trace_path = await _run_featured_refund(trace_dir)
+    events = load_trace(trace_path)
+    started = next(event for event in events if event["event"] == "run_started")
+    assert started["scoped_credentials"] == [
+        "orders:read",
+        "payments:read",
+        "refunds:write",
+    ]
+    assert "memory:write" not in started["scoped_credentials"]
+    credentials = {
+        event["tool"]: event.get("credential")
+        for event in events
+        if event["event"] == "tool_executed"
+    }
+    assert credentials["lookup_order"] == "orders:read"
+    assert credentials["list_payments"] == "payments:read"
+    assert credentials["issue_refund"] == "refunds:write"
+    context_events = [event for event in events if event["event"] == "context_built"]
+    assert [event["step"] for event in context_events] == [1, 2, 3, 4]
+    assert all(isinstance(event["recent_turns"], list) for event in context_events)
+    assert len(context_events[-1]["recent_turns"]) == 3

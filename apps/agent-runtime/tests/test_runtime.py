@@ -18,7 +18,7 @@ from ras_runtime.commerce import OrderNotFound
 from ras_runtime.config import Settings
 from ras_runtime.loop import AgentLoop
 from ras_runtime.model_client import ScriptedModelClient
-from ras_runtime.store import InMemoryStore
+from ras_state import InMemoryStateStore
 from typer.testing import CliRunner
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -156,7 +156,7 @@ async def test_scripted_client_reads_scenario_fixture() -> None:
 async def test_featured_read_only_run_completes_in_memory() -> None:
     model = RecordingScripted(SCENARIO)
     commerce = InMemoryCommerce({"ord_4471": ORDER})
-    store = InMemoryStore()
+    store = InMemoryStateStore()
     loop = AgentLoop(model, commerce, store, Settings())
 
     result = await loop.run("req_demo_0001", "cus_1042", GOAL)
@@ -206,7 +206,7 @@ async def test_invalid_proposal_returns_instructional_error_then_finishes(
         )
     )
     commerce = InMemoryCommerce({"ord_4471": ORDER})
-    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStore(), Settings())
+    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStateStore(), Settings())
 
     result = await loop.run("req_demo_0001", "cus_1042", GOAL)
 
@@ -222,7 +222,7 @@ async def test_limit_steps_stops_the_run() -> None:
     loop = AgentLoop(
         ScriptedModelClient(SCENARIO),
         InMemoryCommerce({"ord_4471": ORDER}),
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(max_steps=1),
     )
 
@@ -317,7 +317,7 @@ async def test_unknown_order_becomes_not_found_tool_result(tmp_path: Path) -> No
     loop = AgentLoop(
         ScriptedModelClient(scenario),
         InMemoryCommerce({"ord_4471": ORDER}),
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(),
     )
 
