@@ -6,7 +6,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -33,6 +33,7 @@ from ras_state import (
     ApprovalSource,
     LedgerExecutor,
     RunRecord,
+    RunRequestConflict,
     StateStore,
 )
 from ras_tools import (
@@ -259,7 +260,14 @@ class AgentLoop:
             ended_at=None,
         )
         self._log_ids = (record.run_id, record.request_id)
-        self._state.save_run(record)
+        try:
+            self._state.save_run(record)
+        except RunRequestConflict:
+            existing = self._state.get_run_by_request(request_id)
+            if existing is None:
+                raise
+            self._log_ids = (existing.run_id, existing.request_id)
+            return await resume_run(self, existing)
         self._open_trace(record.run_id)
         resolved_branch, resolved_task = self._route_from_record(record)
         self._tracer.emit_run_started(
@@ -1220,20 +1228,12 @@ class AgentLoop:
         *,
         exclude: tuple[str, str] | None = None,
     ) -> int:
-        count = 0
-        for run in self._store.list_runs():
-            if run.actor_id != actor_id:
-                continue
-            for step in self._store.steps_for(run.run_id):
-                if elapsed_seconds(step.created_at, now) > 60:
-                    continue
-                for proposal in step.proposals:
-                    if proposal.tool not in WRITE_TOOLS:
-                        continue
-                    if exclude is not None and (run.run_id, proposal.id) == exclude:
-                        continue
-                    count += 1
-        return count
+        return self._store.write_proposal_count(
+            actor_id,
+            now - timedelta(seconds=60),
+            WRITE_TOOLS,
+            exclude=exclude,
+        )
 
     def _gate_decision(
         self,

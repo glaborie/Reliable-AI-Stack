@@ -15,6 +15,8 @@ from ras_state import (
     Approvals,
     InMemoryStateStore,
     LedgerExecutor,
+    RunRecord,
+    RunRequestConflict,
     SQLiteStateStore,
     StepRecord,
 )
@@ -240,3 +242,154 @@ def test_sqlite_migrates_steps_table_missing_cache_read_tokens(tmp_path: Path) -
     step = _step(cache_read_tokens=7)
     store.save_step(step)
     assert store.steps_for("run_1") == [step]
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "sqlite"])
+def test_denial_overrides_stored_approval(store_kind: str, tmp_path: Path) -> None:
+    store = _store(store_kind, tmp_path)
+    approvals = Approvals(store)
+    approvals.request(_approval_request("appr_1"), run_id="run_1", now=NOW)
+    approved = approvals.decide(
+        "appr_1",
+        approver_id="appr_001",
+        decision="approved",
+        actor_id="cus_1042",
+        now=NOW,
+    )
+    assert approved.decision == "approved"
+
+    denied = approvals.decide(
+        "appr_1",
+        approver_id="appr_001",
+        decision="denied",
+        actor_id="cus_1042",
+        now=NOW + timedelta(seconds=1),
+    )
+
+    assert denied.decision == "denied"
+    record = store.get_approval("appr_1")
+    assert record is not None
+    assert record.status == "denied"
+    assert approvals.approved_hashes("run_1", NOW + timedelta(seconds=2)) == ()
+
+
+def _run(run_id: str, request_id: str, actor_id: str = "cus_1042") -> RunRecord:
+    return RunRecord(
+        run_id=run_id,
+        request_id=request_id,
+        actor_id=actor_id,
+        goal="goal",
+        route_json={"branch": "agent", "task_type": "unspecified"},
+        status="running",
+        stop_reason=None,
+        started_at=NOW,
+        ended_at=None,
+    )
+
+
+def _proposal_step(
+    run_id: str,
+    step_no: int,
+    created_at: datetime,
+    proposals: list[Proposal],
+) -> StepRecord:
+    return StepRecord(
+        run_id=run_id,
+        step_no=step_no,
+        ctx_hash="ctx",
+        prefix_hash="prefix",
+        proposals=proposals,
+        results=[],
+        tokens_in=1,
+        tokens_out=1,
+        cost_usd=Decimal("0"),
+        created_at=created_at,
+    )
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "sqlite"])
+def test_duplicate_request_id_raises_run_request_conflict(
+    store_kind: str, tmp_path: Path
+) -> None:
+    store = _store(store_kind, tmp_path)
+    original = _run("run_1", "req_1")
+    store.save_run(original)
+
+    with pytest.raises(RunRequestConflict):
+        store.save_run(_run("run_2", "req_1"))
+
+    assert store.get_run_by_request("req_1") == original
+    updated = original.model_copy(update={"status": "completed", "stop_reason": "completed"})
+    store.save_run(updated)
+    assert store.get_run("run_1") == updated
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "sqlite"])
+def test_write_proposal_count_filters_actor_window_tools_and_exclude(
+    store_kind: str, tmp_path: Path
+) -> None:
+    store = _store(store_kind, tmp_path)
+    store.save_run(_run("run_a", "req_a", "cus_1042"))
+    store.save_run(_run("run_b", "req_b", "cus_2033"))
+    store.save_step(
+        _proposal_step(
+            "run_a",
+            1,
+            NOW - timedelta(seconds=10),
+            [
+                Proposal(id="p1", tool="issue_refund", args={}),
+                Proposal(id="p2", tool="remember_fact", args={}),
+                Proposal(id="p3", tool="lookup_order", args={}),
+            ],
+        )
+    )
+    store.save_step(
+        _proposal_step(
+            "run_a",
+            2,
+            NOW - timedelta(seconds=60),
+            [Proposal(id="p4", tool="issue_refund", args={})],
+        )
+    )
+    store.save_step(
+        _proposal_step(
+            "run_a",
+            3,
+            NOW - timedelta(seconds=61),
+            [Proposal(id="p5", tool="issue_refund", args={})],
+        )
+    )
+    store.save_step(
+        _proposal_step(
+            "run_b",
+            1,
+            NOW - timedelta(seconds=5),
+            [Proposal(id="p6", tool="issue_refund", args={})],
+        )
+    )
+    tools = frozenset({"issue_refund", "remember_fact"})
+    since = NOW - timedelta(seconds=60)
+
+    assert store.write_proposal_count("cus_1042", since, tools) == 3
+    assert store.write_proposal_count("cus_1042", since, tools, exclude=("run_a", "p1")) == 2
+
+
+def test_sqlite_store_memory_db_and_threaded_access() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = SQLiteStateStore(":memory:")
+    step = _step(cache_read_tokens=3)
+    store.save_step(step)
+    assert store.steps_for("run_1") == [step]
+
+    def add(index: int) -> None:
+        store.add_memory(
+            kind="semantic",
+            subject_id=f"cus_{index}",
+            content=f"fact {index}",
+            provenance="test",
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(add, range(16)))
+    assert len(store.all_memories()) == 16

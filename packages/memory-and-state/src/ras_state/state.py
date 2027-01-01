@@ -34,6 +34,10 @@ class RefundTimeout(Exception):
     """The refund request timed out; the outcome may have been applied."""
 
 
+class RunRequestConflict(Exception):
+    """Another run already exists for the same request_id."""
+
+
 class RefundGateway(Protocol):
     async def refund(
         self,
@@ -225,6 +229,15 @@ class StateStore(Protocol):
 
     def get_actor(self, actor_id: str) -> ActorRecord | None: ...
 
+    def write_proposal_count(
+        self,
+        actor_id: str,
+        since: datetime,
+        tools: frozenset[str],
+        *,
+        exclude: tuple[str, str] | None = None,
+    ) -> int: ...
+
 
 class InMemoryStateStore:
     def __init__(self) -> None:
@@ -256,6 +269,9 @@ class InMemoryStateStore:
         return [record for record in self._approvals.values() if record.run_id == run_id]
 
     def save_run(self, record: RunRecord) -> None:
+        for existing in self._runs.values():
+            if existing.request_id == record.request_id and existing.run_id != record.run_id:
+                raise RunRequestConflict(f"request_id already exists: {record.request_id}")
         self._runs[record.run_id] = record
 
     def get_run(self, run_id: str) -> RunRecord | None:
@@ -324,6 +340,29 @@ class InMemoryStateStore:
 
     def get_actor(self, actor_id: str) -> ActorRecord | None:
         return self._actors.get(actor_id)
+
+    def write_proposal_count(
+        self,
+        actor_id: str,
+        since: datetime,
+        tools: frozenset[str],
+        *,
+        exclude: tuple[str, str] | None = None,
+    ) -> int:
+        count = 0
+        for step in self._steps.values():
+            if step.created_at < since:
+                continue
+            run = self._runs.get(step.run_id)
+            if run is None or run.actor_id != actor_id:
+                continue
+            for proposal in step.proposals:
+                if proposal.tool not in tools:
+                    continue
+                if exclude is not None and (step.run_id, proposal.id) == exclude:
+                    continue
+                count += 1
+        return count
 
 
 def derive_idempotency_key(request_id: str, payment_id: str, amount_cents: int) -> str:
@@ -563,7 +602,7 @@ class Approvals:
                 approver_id=approver_id,
                 now=now,
             )
-        if record.status == "approved" and record.expires_at > now:
+        if decision != "denied" and record.status == "approved" and record.expires_at > now:
             return self._record_outcome(
                 None,
                 approval_id=approval_id,

@@ -134,6 +134,11 @@ class Crash(BaseException):
     pass
 
 
+class FailIfCalledClient:
+    async def complete(self, req: ModelRequest) -> ModelResponse:
+        raise AssertionError("model must not be called")
+
+
 class CrashOnSecondModelCall(ScriptedModelClient):
     def __init__(self, path: Path) -> None:
         super().__init__(path)
@@ -154,11 +159,6 @@ class RecordingScripted(ScriptedModelClient):
     async def complete(self, req: ModelRequest) -> ModelResponse:
         self.calls += 1
         return await super().complete(req)
-
-
-class FailIfCalledClient:
-    async def complete(self, req: ModelRequest) -> ModelResponse:
-        raise AssertionError("model must not be called")
 
 
 def test_sqlite_state_store_round_trips_all_records(tmp_path: Path) -> None:
@@ -597,3 +597,39 @@ async def test_approval_resume_does_not_double_count_persisted_write_proposal(
 
     assert result.stop_reason == StopReason.completed
     assert len(commerce.refunds) == 1
+
+
+async def test_run_conflict_resumes_existing_run(tmp_path: Path) -> None:
+    db = tmp_path / "reliable.db"
+    existing_store = SQLiteStateStore(db)
+    existing_store.save_run(
+        RunRecord(
+            run_id="run_existing",
+            request_id=REQUEST_ID,
+            actor_id="cus_1042",
+            goal=GOAL,
+            route_json={"branch": "agent", "task_type": "unspecified"},
+            status="completed",
+            stop_reason="completed",
+            started_at=datetime.now(UTC),
+            ended_at=datetime.now(UTC),
+        )
+    )
+
+    class RaceStore(SQLiteStateStore):
+        hide_existing = True
+
+        def get_run_by_request(self, request_id: str) -> RunRecord | None:
+            if self.hide_existing:
+                type(self).hide_existing = False
+                return None
+            return super().get_run_by_request(request_id)
+
+    store = RaceStore(db)
+    loop = AgentLoop(FailIfCalledClient(), FakeCommerce(), store, Settings())
+
+    result = await loop.run(REQUEST_ID, "cus_1042", GOAL)
+
+    assert result.run_id == "run_existing"
+    assert result.stop_reason == StopReason.completed
+    assert len(store.list_runs()) == 1

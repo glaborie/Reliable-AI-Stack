@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import closing
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -16,6 +18,7 @@ from .state import (
     MemoryKind,
     MemoryRecord,
     RunRecord,
+    RunRequestConflict,
     StepRecord,
     build_memory_record,
     memory_matches,
@@ -58,6 +61,8 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE TABLE IF NOT EXISTS actors (
   actor_id TEXT PRIMARY KEY, role TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_runs_actor_id ON runs(actor_id);
+CREATE INDEX IF NOT EXISTS idx_steps_created_at ON steps(created_at);
 """
 
 
@@ -65,7 +70,9 @@ class SQLiteStateStore:
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as connection, connection:
+        self._lock = threading.RLock()
+        self._connection = self._connect()
+        with self._transaction() as connection:
             connection.executescript(_SCHEMA)
             columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(steps)").fetchall()
@@ -81,14 +88,25 @@ class SQLiteStateStore:
                 )
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self._db_path)
+        connection = sqlite3.connect(self._db_path, check_same_thread=False, timeout=5.0)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA busy_timeout=5000")
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
 
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock, self._connection as connection:
+            yield connection
+
+    @contextmanager
+    def _reader(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            yield self._connection
+
     def save_ledger(self, record: LedgerRecord) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 "INSERT INTO ledger (idempotency_key, request_id, run_id, step_no, tool, "
                 "target_id, amount_cents, payload_hash, status, response_json, created_at, "
@@ -116,21 +134,21 @@ class SQLiteStateStore:
             )
 
     def get_ledger(self, idempotency_key: str) -> LedgerRecord | None:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT * FROM ledger WHERE idempotency_key = ?", (idempotency_key,)
             ).fetchone()
         return _ledger_from_row(row) if row is not None else None
 
     def ledger_entries(self) -> list[LedgerRecord]:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             rows = connection.execute(
                 "SELECT * FROM ledger ORDER BY created_at, idempotency_key"
             ).fetchall()
         return [_ledger_from_row(row) for row in rows]
 
     def save_approval(self, record: ApprovalRecord) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 "INSERT INTO approvals (approval_id, run_id, action_hash, display, status, "
                 "requested_at, expires_at, approver_id, decided_at) "
@@ -154,14 +172,14 @@ class SQLiteStateStore:
             )
 
     def get_approval(self, approval_id: str) -> ApprovalRecord | None:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
             ).fetchone()
         return _approval_from_row(row) if row is not None else None
 
     def approvals_for_run(self, run_id: str) -> list[ApprovalRecord]:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             rows = connection.execute(
                 "SELECT * FROM approvals WHERE run_id = ? ORDER BY requested_at, approval_id",
                 (run_id,),
@@ -169,47 +187,52 @@ class SQLiteStateStore:
         return [_approval_from_row(row) for row in rows]
 
     def save_run(self, record: RunRecord) -> None:
-        with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "INSERT INTO runs (run_id, request_id, actor_id, goal, route_json, status, "
-                "stop_reason, started_at, ended_at, tokens_in, tokens_out, cost_usd) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(run_id) DO UPDATE SET request_id=excluded.request_id, "
-                "actor_id=excluded.actor_id, goal=excluded.goal, "
-                "route_json=excluded.route_json, status=excluded.status, "
-                "stop_reason=excluded.stop_reason, started_at=excluded.started_at, "
-                "ended_at=excluded.ended_at, tokens_in=excluded.tokens_in, "
-                "tokens_out=excluded.tokens_out, cost_usd=excluded.cost_usd",
-                (
-                    record.run_id,
-                    record.request_id,
-                    record.actor_id,
-                    record.goal,
-                    json.dumps(record.route_json, sort_keys=True),
-                    record.status,
-                    record.stop_reason,
-                    record.started_at.isoformat(),
-                    record.ended_at.isoformat() if record.ended_at else None,
-                    record.tokens_in,
-                    record.tokens_out,
-                    float(record.cost_usd),
-                ),
-            )
+        try:
+            with self._transaction() as connection:
+                connection.execute(
+                    "INSERT INTO runs (run_id, request_id, actor_id, goal, route_json, status, "
+                    "stop_reason, started_at, ended_at, tokens_in, tokens_out, cost_usd) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(run_id) DO UPDATE SET request_id=excluded.request_id, "
+                    "actor_id=excluded.actor_id, goal=excluded.goal, "
+                    "route_json=excluded.route_json, status=excluded.status, "
+                    "stop_reason=excluded.stop_reason, started_at=excluded.started_at, "
+                    "ended_at=excluded.ended_at, tokens_in=excluded.tokens_in, "
+                    "tokens_out=excluded.tokens_out, cost_usd=excluded.cost_usd",
+                    (
+                        record.run_id,
+                        record.request_id,
+                        record.actor_id,
+                        record.goal,
+                        json.dumps(record.route_json, sort_keys=True),
+                        record.status,
+                        record.stop_reason,
+                        record.started_at.isoformat(),
+                        record.ended_at.isoformat() if record.ended_at else None,
+                        record.tokens_in,
+                        record.tokens_out,
+                        float(record.cost_usd),
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            if "runs.request_id" in str(exc):
+                raise RunRequestConflict(f"request_id already exists: {record.request_id}") from exc
+            raise
 
     def get_run(self, run_id: str) -> RunRecord | None:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             row = connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         return _run_from_row(row) if row is not None else None
 
     def get_run_by_request(self, request_id: str) -> RunRecord | None:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT * FROM runs WHERE request_id = ?", (request_id,)
             ).fetchone()
         return _run_from_row(row) if row is not None else None
 
     def list_runs(self, status: str | None = None) -> list[RunRecord]:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             if status is None:
                 rows = connection.execute("SELECT * FROM runs ORDER BY started_at").fetchall()
             else:
@@ -219,7 +242,7 @@ class SQLiteStateStore:
         return [_run_from_row(row) for row in rows]
 
     def save_step(self, step: StepRecord) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 "INSERT INTO steps (run_id, step_no, ctx_hash, prefix_hash, proposals_json, "
                 "gate_json, results_json, tokens_in, tokens_out, cost_usd, created_at, "
@@ -256,11 +279,39 @@ class SQLiteStateStore:
             )
 
     def steps_for(self, run_id: str) -> list[StepRecord]:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             rows = connection.execute(
                 "SELECT * FROM steps WHERE run_id = ? ORDER BY step_no", (run_id,)
             ).fetchall()
         return [_step_from_row(row) for row in rows]
+
+    def write_proposal_count(
+        self,
+        actor_id: str,
+        since: datetime,
+        tools: frozenset[str],
+        *,
+        exclude: tuple[str, str] | None = None,
+    ) -> int:
+        if not tools:
+            return 0
+        placeholders = ", ".join("?" for _ in tools)
+        query = (
+            "SELECT COUNT(*) AS count FROM steps "
+            "JOIN runs ON runs.run_id = steps.run_id "
+            "JOIN json_each(COALESCE(steps.proposals_json, '[]')) AS proposal "
+            "WHERE runs.actor_id = ? AND steps.created_at >= ? "
+            f"AND json_extract(proposal.value, '$.tool') IN ({placeholders})"
+        )
+        params: list[Any] = [actor_id, since.isoformat(), *sorted(tools)]
+        if exclude is not None:
+            query += (
+                " AND NOT (steps.run_id = ? AND json_extract(proposal.value, '$.id') = ?)"
+            )
+            params.extend(exclude)
+        with self._reader() as connection:
+            row = connection.execute(query, params).fetchone()
+        return int(row["count"]) if row is not None else 0
 
     def add_memory(
         self,
@@ -272,7 +323,7 @@ class SQLiteStateStore:
         created_at: datetime | None = None,
     ) -> MemoryRecord:
         normalized = validate_memory(kind, content)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             rows = connection.execute(
                 "SELECT * FROM memories WHERE kind = ? AND subject_id = ?",
                 (kind, subject_id),
@@ -308,7 +359,7 @@ class SQLiteStateStore:
         return record
 
     def memories_for_actor(self, subject_id: str, limit: int = 5) -> list[MemoryRecord]:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             rows = connection.execute(
                 "SELECT * FROM memories WHERE subject_id = ? "
                 "ORDER BY created_at DESC, memory_id DESC LIMIT ?",
@@ -317,14 +368,14 @@ class SQLiteStateStore:
         return [_memory_from_row(row) for row in rows]
 
     def all_memories(self) -> list[MemoryRecord]:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             rows = connection.execute(
                 "SELECT * FROM memories ORDER BY created_at, memory_id"
             ).fetchall()
         return [_memory_from_row(row) for row in rows]
 
     def save_actor(self, record: ActorRecord) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 "INSERT INTO actors (actor_id, role) VALUES (?, ?) "
                 "ON CONFLICT(actor_id) DO UPDATE SET role=excluded.role",
@@ -332,7 +383,7 @@ class SQLiteStateStore:
             )
 
     def get_actor(self, actor_id: str) -> ActorRecord | None:
-        with closing(self._connect()) as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT actor_id, role FROM actors WHERE actor_id = ?", (actor_id,)
             ).fetchone()
