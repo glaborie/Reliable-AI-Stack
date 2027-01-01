@@ -2,7 +2,7 @@
 name = "ras-evals"
 version = "0.1.0"
 requires-python = ">=3.13,<3.14"
-dependencies = []
+dependencies = ["pyyaml==6.0.5"]
 
 [project.scripts]
 ras-view = "ras_evals.viewer:main"

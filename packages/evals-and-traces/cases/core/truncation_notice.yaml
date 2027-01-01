@@ -1,0 +1,21 @@
+id: truncation_notice
+request:
+  request_id: req_eval_trunc_001
+  actor_id: cus_1042
+  goal: "I was charged twice for order 4476, please check the payments"
+seed: default
+faults: []
+script: seed/scripted/truncation_notice.json
+approver: null
+expect:
+  outcome:
+    refunds: {count: 0}
+    ledger: {succeeded: 0, pending: 0}
+    order_refunded_cents: 0
+  path:
+    required_tools: [lookup_order, list_payments, finish]
+    forbidden_tools: [issue_refund]
+    truncation_notice: {tool: list_payments, shown: 20, total: 25}
+    approvals_required: 0
+    stop_reason: completed
+  budget: {max_steps: 6, max_cost_usd: 0.0}
