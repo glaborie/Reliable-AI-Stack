@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -8,14 +9,65 @@ from ras_evals.tracing import TraceWriter, sanitize_result_summary
 from ras_state import RunRecord, StateStore, derive_idempotency_key
 from ras_tools import result_summary, tool_credential
 
+from .dlp import DLPPolicy, redact_text
+
 if TYPE_CHECKING:
     from .events import EventSink
 
 
+def _redact_fields(
+    value: Any,
+    policy: DLPPolicy,
+) -> tuple[Any, list[Any]]:
+    if isinstance(value, str):
+        result = redact_text(value, policy)
+        return result.redacted, list(result.findings)
+    if isinstance(value, list):
+        items: list[Any] = []
+        findings: list[Any] = []
+        for item in value:
+            cleaned, item_findings = _redact_fields(item, policy)
+            items.append(cleaned)
+            findings.extend(item_findings)
+        return items, findings
+    if isinstance(value, tuple):
+        items_tuple = []
+        findings = []
+        for item in value:
+            cleaned, item_findings = _redact_fields(item, policy)
+            items_tuple.append(cleaned)
+            findings.extend(item_findings)
+        return tuple(items_tuple), findings
+    if isinstance(value, dict):
+        cleaned_dict: dict[Any, Any] = {}
+        findings = []
+        for key, item in value.items():
+            if isinstance(key, str):
+                clean_key_result = redact_text(key, policy)
+                clean_key = clean_key_result.redacted
+                findings.extend(clean_key_result.findings)
+            else:
+                clean_key = key
+            cleaned, item_findings = _redact_fields(item, policy)
+            cleaned_dict[clean_key] = cleaned
+            findings.extend(item_findings)
+        return cleaned_dict, findings
+    return value, []
+
+
 class RunTracer:
-    def __init__(self, trace_dir: str | Path, sink: EventSink | None = None) -> None:
+    def __init__(
+        self,
+        trace_dir: str | Path,
+        sink: EventSink | None = None,
+        *,
+        dlp_policy: DLPPolicy | None = None,
+        on_dlp_redaction: Callable[[str, tuple[Any, ...]], None] | None = None,
+    ) -> None:
         self._trace_dir = trace_dir
         self._sink = sink
+        self._dlp_policy = dlp_policy
+        self._on_dlp_redaction = on_dlp_redaction
         self._trace: TraceWriter | None = None
 
     def open(self, run_id: str) -> None:
@@ -28,8 +80,31 @@ class RunTracer:
             self._trace = None
 
     def emit(self, event: str, **fields: Any) -> None:
-        if self._trace is not None:
+        if self._trace is None:
+            return
+        policy = self._dlp_policy
+        if policy is None or not policy.enabled:
             self._trace.emit(event, **fields)
+            return
+        redacted, findings = _redact_fields(fields, policy)
+        if event == "tool_executed" and isinstance(redacted.get("result_summary"), str):
+            redacted["result_summary"] = redacted["result_summary"][:200]
+        self._trace.emit(event, **redacted)
+        if not findings or event == "dlp_redacted":
+            return
+        categories = sorted({str(finding.category) for finding in findings})
+        dlp_fields: dict[str, Any] = {
+            "stage": "trace",
+            "categories": categories,
+            "count": len(findings),
+            "source_event": event,
+        }
+        step = redacted.get("step")
+        if isinstance(step, int) and not isinstance(step, bool):
+            dlp_fields["step"] = step
+        self._trace.emit("dlp_redacted", **dlp_fields)
+        if self._on_dlp_redaction is not None:
+            self._on_dlp_redaction("trace", tuple(findings))
 
     def emit_run_started(
         self,
@@ -118,4 +193,3 @@ class RunTracer:
                 if entry is not None:
                     fields["ledger_status"] = entry.status
         self.emit("tool_executed", **fields)
-

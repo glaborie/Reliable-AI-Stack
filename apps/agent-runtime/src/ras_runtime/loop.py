@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -53,6 +54,7 @@ from .context import (
     action_log_line,
     facts_from_result,
 )
+from .dlp import DLPPolicy, redact_text, redact_value
 from .events import EventSink
 from .gate import (
     GateContext,
@@ -61,6 +63,8 @@ from .gate import (
     evaluate,
     scoped_credentials_for,
 )
+from .guardrails import GuardrailPipeline, GuardrailResult
+from .observability import MetricsRegistry, Span, SpanRecorder, log_event
 from .resume import (
     RETRYABLE_ERROR_CODES,
     RunState,
@@ -78,6 +82,8 @@ from .tracing import RunTracer
 
 MAX_PROPOSALS_PER_BATCH = 4
 FINAL_STEP_TOOLS = ("finish", "ask_human")
+LOGGER = logging.getLogger("ras_runtime")
+SAFE_OUTPUT_FALLBACK = "I can't provide that response right now. Please try again."
 
 
 @dataclass(frozen=True)
@@ -96,6 +102,7 @@ class _ActResult:
     stop_reason: StopReason | None = None
     gate: GateDecision | None = None
     awaiting_approval: ApprovalRequest | None = None
+    detail: str | None = None
 
 
 def _proposal_key(proposal: Proposal) -> tuple[str, str]:
@@ -166,6 +173,11 @@ class AgentLoop:
         approval_source: ApprovalSource | None = None,
         mcp_client: MCPToolClient | None = None,
         trace_dir: str | Path | None = None,
+        *,
+        metrics: MetricsRegistry | None = None,
+        span_recorder: SpanRecorder | None = None,
+        guardrails: GuardrailPipeline | None = None,
+        dlp_policy: DLPPolicy | None = None,
     ) -> None:
         self._model_client = model_client
         self._commerce = commerce
@@ -184,9 +196,21 @@ class AgentLoop:
         self._executor = ToolExecutor(commerce, self._state, self._ledger, mcp_client)
         self._approval_source = approval_source
         self._mcp_client = mcp_client
+        self._metrics = metrics
+        self._span_recorder = span_recorder
+        self._guardrails = guardrails
+        self._dlp_policy = dlp_policy
+        self._observability_enabled = any(
+            item is not None for item in (metrics, span_recorder, guardrails, dlp_policy)
+        )
         self._context_builder = ContextBuilder(tool_schemas(TOOL_NAMES))
         resolved_trace_dir = trace_dir if trace_dir is not None else settings.trace_dir
-        self._tracer = RunTracer(resolved_trace_dir, sink)
+        self._tracer = RunTracer(
+            resolved_trace_dir,
+            sink,
+            dlp_policy=self._effective_dlp_policy(),
+            on_dlp_redaction=self._on_trace_dlp_redaction,
+        )
 
     async def run(
         self,
@@ -216,17 +240,25 @@ class AgentLoop:
                 "confidence": 1.0,
                 "latency_ms": route_latency_ms,
             }
+        goal_to_store = goal
+        input_findings: tuple[Any, ...] = ()
+        policy = self._active_dlp_policy()
+        if policy is not None:
+            goal_redaction = redact_text(goal, policy)
+            goal_to_store = goal_redaction.redacted
+            input_findings = goal_redaction.findings
         record = RunRecord(
             run_id=f"run_{uuid.uuid4().hex[:12]}",
             request_id=request_id,
             actor_id=actor_id,
-            goal=goal,
+            goal=goal_to_store,
             route_json=route_json,
             status="running",
             stop_reason=None,
             started_at=datetime.now(UTC),
             ended_at=None,
         )
+        self._log_ids = (record.run_id, record.request_id)
         self._state.save_run(record)
         self._open_trace(record.run_id)
         resolved_branch, resolved_task = self._route_from_record(record)
@@ -235,6 +267,13 @@ class AgentLoop:
             mode=self._settings.mode,
             scoped_credentials=scoped_credentials_for(resolved_branch, resolved_task),
         )
+        if input_findings:
+            self._record_dlp(
+                "input",
+                input_findings,
+                request_id=record.request_id,
+                run_id=record.run_id,
+            )
         return await self._execute(record, [])
 
     def _open_trace(self, run_id: str) -> None:
@@ -245,6 +284,475 @@ class AgentLoop:
 
     def _trace_event(self, event: str, **fields: Any) -> None:
         self._tracer.emit(event, **fields)
+
+    def _effective_dlp_policy(self) -> DLPPolicy | None:
+        if self._dlp_policy is not None:
+            return self._dlp_policy
+        if self._guardrails is not None:
+            return self._guardrails.config.dlp_policy
+        return None
+
+    def _active_dlp_policy(self) -> DLPPolicy | None:
+        policy = self._effective_dlp_policy()
+        if policy is None or not policy.enabled:
+            return None
+        return policy
+
+    @staticmethod
+    def _redact_obj_with_findings(obj: Any, policy: DLPPolicy) -> tuple[Any, list[Any]]:
+        if isinstance(obj, str):
+            result = redact_text(obj, policy)
+            return result.redacted, list(result.findings)
+        if isinstance(obj, list):
+            items: list[Any] = []
+            findings: list[Any] = []
+            for item in obj:
+                cleaned, item_findings = AgentLoop._redact_obj_with_findings(item, policy)
+                items.append(cleaned)
+                findings.extend(item_findings)
+            return items, findings
+        if isinstance(obj, tuple):
+            tuple_items: list[Any] = []
+            findings = []
+            for item in obj:
+                cleaned, item_findings = AgentLoop._redact_obj_with_findings(item, policy)
+                tuple_items.append(cleaned)
+                findings.extend(item_findings)
+            return tuple(tuple_items), findings
+        if isinstance(obj, dict):
+            cleaned_dict: dict[Any, Any] = {}
+            findings = []
+            for key, value in obj.items():
+                if isinstance(key, str):
+                    key_result = redact_text(key, policy)
+                    clean_key: Any = key_result.redacted
+                    findings.extend(key_result.findings)
+                else:
+                    clean_key = key
+                cleaned, value_findings = AgentLoop._redact_obj_with_findings(value, policy)
+                cleaned_dict[clean_key] = cleaned
+                findings.extend(value_findings)
+            return cleaned_dict, findings
+        if isinstance(obj, (int, float, bool, type(None))):
+            return obj, []
+        model_dump = getattr(obj, "model_dump", None)
+        if callable(model_dump):
+            try:
+                dumped = model_dump(mode="json")
+            except TypeError:
+                dumped = model_dump()
+            return AgentLoop._redact_obj_with_findings(dumped, policy)
+        return obj, []
+
+    def _redact_text(
+        self,
+        text: str,
+        *,
+        stage: str,
+        step: int | None = None,
+        request_id: str | None = None,
+        run_id: str | None = None,
+        emit_trace: bool = True,
+    ) -> str:
+        policy = self._active_dlp_policy()
+        if policy is None or not text:
+            return text
+        result = redact_text(text, policy)
+        if result.findings:
+            self._record_dlp(
+                stage,
+                result.findings,
+                step=step,
+                request_id=request_id,
+                run_id=run_id,
+                emit_trace=emit_trace,
+            )
+        return result.redacted
+
+    def _redact_value(
+        self,
+        value: Any,
+        *,
+        stage: str,
+        step: int | None = None,
+        request_id: str | None = None,
+        run_id: str | None = None,
+        emit_trace: bool = True,
+    ) -> Any:
+        policy = self._active_dlp_policy()
+        if policy is None:
+            return value
+        cleaned, findings = self._redact_obj_with_findings(value, policy)
+        if findings:
+            self._record_dlp(
+                stage,
+                findings,
+                step=step,
+                request_id=request_id,
+                run_id=run_id,
+                emit_trace=emit_trace,
+            )
+        return cleaned
+
+    def _redact_context_value(self, value: Any) -> Any:
+        policy = self._active_dlp_policy()
+        if policy is None:
+            return value
+        return redact_value(value, policy)
+
+    def _record_dlp(
+        self,
+        stage: str,
+        findings: Any,
+        *,
+        step: int | None = None,
+        request_id: str | None = None,
+        run_id: str | None = None,
+        emit_trace: bool = True,
+    ) -> None:
+        finding_list = list(findings)
+        if not finding_list:
+            return
+        category_counts: dict[str, int] = {}
+        for finding in finding_list:
+            category = str(getattr(finding, "category", "") or "unknown")
+            if category.startswith("dlp:"):
+                category = category.split(":", 1)[1]
+            category_counts[category] = category_counts.get(category, 0) + 1
+        total = sum(category_counts.values())
+        categories = sorted(category_counts)
+        if self._metrics is not None:
+            self._metrics.dlp_redactions(total, category_counts)
+        fields: dict[str, Any] = {
+            "stage": stage,
+            "categories": categories,
+            "count": total,
+        }
+        if step is not None and step > 0:
+            fields["step"] = step
+        if emit_trace:
+            self._trace_event("dlp_redacted", **fields)
+        self._log("dlp_redacted", request_id=request_id, run_id=run_id, **fields)
+
+    def _on_trace_dlp_redaction(self, stage: str, findings: tuple[Any, ...]) -> None:
+        run_id, request_id = getattr(self, "_log_ids", (None, None))
+        self._record_dlp(
+            stage,
+            findings,
+            request_id=request_id,
+            run_id=run_id,
+            emit_trace=False,
+        )
+
+    def _record_guardrail(
+        self,
+        stage: str,
+        result: GuardrailResult,
+        *,
+        step: int | None = None,
+        request_id: str | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        finding_count = int(result.metadata.get("finding_count", len(result.findings)))
+        categories = [
+            str(getattr(finding, "category", "") or "") for finding in result.findings
+        ]
+        if any(category == "dlp" or category.startswith("dlp:") for category in categories):
+            kind = "dlp"
+        elif categories:
+            kind = categories[0].split(":", 1)[0] or stage
+        else:
+            kind = stage
+        if self._metrics is not None and result.action != "allow":
+            self._metrics.guardrail(result.action, kind)
+        fields: dict[str, Any] = {
+            "stage": stage,
+            "action": result.action,
+            "code": result.code,
+            "finding_count": finding_count,
+        }
+        if step is not None and step > 0:
+            fields["step"] = step
+        self._trace_event("guardrail_decided", **fields)
+        self._log("guardrail_decided", request_id=request_id, run_id=run_id, **fields)
+        dlp_findings = [
+            finding
+            for finding in result.findings
+            if str(getattr(finding, "category", "")).startswith("dlp:")
+        ]
+        if dlp_findings:
+            self._record_dlp(
+                stage,
+                dlp_findings,
+                step=step,
+                request_id=request_id,
+                run_id=run_id,
+            )
+
+    def _log(
+        self,
+        event: str,
+        *,
+        request_id: str | None = None,
+        run_id: str | None = None,
+        **fields: Any,
+    ) -> None:
+        if not self._observability_enabled:
+            return
+        payload: dict[str, Any] = dict(fields)
+        if request_id is not None:
+            payload["request_id"] = request_id
+        if run_id is not None:
+            payload["run_id"] = run_id
+        policy = self._active_dlp_policy()
+        if policy is not None:
+            payload = redact_value(payload, policy)
+        log_event(LOGGER, event, **payload)
+
+    def _start_span(
+        self,
+        name: str,
+        *,
+        trace_id: str,
+        attributes: dict[str, Any],
+    ) -> Span | None:
+        if self._span_recorder is None:
+            return None
+        return self._span_recorder.start_span(name, attributes=attributes, trace_id=trace_id)
+
+    def _end_span(
+        self,
+        span: Span | None,
+        *,
+        status: str = "ok",
+        error: str | None = None,
+    ) -> None:
+        if self._span_recorder is None or span is None:
+            return
+        self._span_recorder.end_span(span, status=status, error=error)
+
+
+    def _sanitize_context_inputs(
+        self,
+        goal: str,
+        facts: list[ConfirmedFact],
+        action_log: list[str],
+        turns: list[TurnSnapshot],
+    ) -> tuple[str, list[ConfirmedFact], list[str], list[TurnSnapshot]]:
+        policy = self._active_dlp_policy()
+        if policy is None:
+            return goal, facts, action_log, turns
+        cleaned_facts = [
+            replace(
+                fact,
+                key=str(redact_value(fact.key, policy)),
+                value=str(redact_value(fact.value, policy)),
+                source=str(redact_value(fact.source, policy)),
+            )
+            for fact in facts
+        ]
+        cleaned_log = [str(redact_value(line, policy)) for line in action_log]
+        cleaned_turns: list[TurnSnapshot] = []
+        for turn in turns:
+            cleaned_proposals = [
+                proposal.model_copy(update={"args": redact_value(proposal.args, policy)})
+                for proposal in turn.proposals
+            ]
+            cleaned_results: list[ToolResult] = []
+            for result in turn.results:
+                updates: dict[str, Any] = {}
+                if result.data is not None:
+                    updates["data"] = redact_value(result.data, policy)
+                if result.error is not None:
+                    updates["error"] = result.error.model_copy(
+                        update={
+                            "message": str(redact_value(result.error.message, policy)),
+                            "try_next": (
+                                str(redact_value(result.error.try_next, policy))
+                                if result.error.try_next is not None
+                                else None
+                            ),
+                        }
+                    )
+                if result.receipt is not None:
+                    updates["receipt"] = redact_value(result.receipt, policy)
+                cleaned_results.append(result.model_copy(update=updates))
+            cleaned_turns.append(
+                replace(turn, proposals=cleaned_proposals, results=cleaned_results)
+            )
+        return str(redact_value(goal, policy)), cleaned_facts, cleaned_log, cleaned_turns
+
+    def _sanitize_proposals_for_storage(
+        self,
+        proposals: list[Proposal],
+        *,
+        step: int,
+        request_id: str,
+        run_id: str,
+    ) -> list[Proposal]:
+        policy = self._active_dlp_policy()
+        if policy is None:
+            return proposals
+        findings: list[Any] = []
+        sanitized: list[Proposal] = []
+        for proposal in proposals:
+            cleaned_args, args_findings = self._redact_obj_with_findings(proposal.args, policy)
+            sanitized.append(proposal.model_copy(update={"args": cleaned_args}))
+            findings.extend(args_findings)
+        if findings:
+            self._record_dlp(
+                "model_output",
+                findings,
+                step=step,
+                request_id=request_id,
+                run_id=run_id,
+            )
+        return sanitized
+
+    def _sanitize_tool_result(self, result: ToolResult, state: RunState) -> ToolResult:
+        step = state.step_no
+        request_id = state.request_id
+        run_id = state.run_id
+        if self._guardrails is not None:
+            checked = self._guardrails.check_tool_output(result.data or result)
+            self._record_guardrail(
+                "tool_output",
+                checked,
+                step=step,
+                request_id=request_id,
+                run_id=run_id,
+            )
+            if checked.action == "block" or not checked.allowed:
+                return result.model_copy(
+                    update={
+                        "ok": False,
+                        "data": None,
+                        "receipt": None,
+                        "error": ToolError(
+                            code="guardrail_blocked",
+                            message=f"Tool output blocked by guardrail ({checked.code}).",
+                            try_next=(
+                                "Continue with the information already available, or finish."
+                            ),
+                        ),
+                    }
+                )
+            if result.data is not None and isinstance(checked.sanitized, dict):
+                result = result.model_copy(update={"data": checked.sanitized})
+            elif result.data is None and result.error is not None:
+                error_checked = self._guardrails.check_tool_output(result.error.message)
+                self._record_guardrail(
+                    "tool_output",
+                    error_checked,
+                    step=step,
+                    request_id=request_id,
+                    run_id=run_id,
+                )
+                if error_checked.action == "block" or not error_checked.allowed:
+                    return result.model_copy(
+                        update={
+                            "ok": False,
+                            "receipt": None,
+                            "error": ToolError(
+                                code="guardrail_blocked",
+                                message=f"Tool error blocked by guardrail ({error_checked.code}).",
+                                try_next=(
+                                    "Continue with the information already available, or finish."
+                                ),
+                            ),
+                        }
+                    )
+                if isinstance(error_checked.sanitized, str):
+                    result = result.model_copy(
+                        update={
+                            "error": result.error.model_copy(
+                                update={"message": error_checked.sanitized}
+                            )
+                        }
+                    )
+        policy = self._active_dlp_policy()
+        if policy is not None:
+            updates: dict[str, Any] = {}
+            findings: list[Any] = []
+            if result.data is not None:
+                cleaned_data, data_findings = self._redact_obj_with_findings(result.data, policy)
+                updates["data"] = cleaned_data
+                findings.extend(data_findings)
+            if result.error is not None:
+                cleaned_message, message_findings = self._redact_obj_with_findings(
+                    result.error.message, policy
+                )
+                cleaned_try_next, try_next_findings = self._redact_obj_with_findings(
+                    result.error.try_next, policy
+                )
+                updates["error"] = result.error.model_copy(
+                    update={"message": cleaned_message, "try_next": cleaned_try_next}
+                )
+                findings.extend(message_findings)
+                findings.extend(try_next_findings)
+            if result.receipt is not None:
+                cleaned_receipt, receipt_findings = self._redact_obj_with_findings(
+                    result.receipt, policy
+                )
+                updates["receipt"] = cleaned_receipt
+                findings.extend(receipt_findings)
+            if updates:
+                result = result.model_copy(update=updates)
+            if findings:
+                self._record_dlp(
+                    "tool_output",
+                    findings,
+                    step=step,
+                    request_id=request_id,
+                    run_id=run_id,
+                )
+        return result
+
+    def _sanitize_finish_output(
+        self,
+        summary: str,
+        actions_taken: list[str],
+        state: RunState,
+    ) -> tuple[str, list[str], bool, str | None]:
+        step = state.step_no
+        request_id = state.request_id
+        run_id = state.run_id
+        blocked = False
+        blocked_code: str | None = None
+        if self._guardrails is not None:
+            checked = self._guardrails.check_output(summary)
+            self._record_guardrail(
+                "output",
+                checked,
+                step=step,
+                request_id=request_id,
+                run_id=run_id,
+            )
+            if checked.action == "block" or not checked.allowed:
+                blocked = True
+                blocked_code = checked.code
+                summary = SAFE_OUTPUT_FALLBACK
+            elif isinstance(checked.sanitized, str):
+                summary = checked.sanitized
+        if not blocked:
+            summary = self._redact_text(
+                summary,
+                stage="output",
+                step=step,
+                request_id=request_id,
+                run_id=run_id,
+            )
+        actions = [
+            self._redact_text(
+                action,
+                stage="output",
+                step=step,
+                request_id=request_id,
+                run_id=run_id,
+            )
+            for action in actions_taken
+        ]
+        return summary, actions, blocked, blocked_code
 
     @staticmethod
     def _route_from_record(record: RunRecord) -> tuple[RouteBranch, TaskType]:
@@ -288,6 +796,13 @@ class AgentLoop:
         detail: str | None = None,
         awaiting: ApprovalRequest | None = None,
     ) -> RunResult:
+        if detail is not None:
+            detail = self._redact_text(
+                detail,
+                stage="output",
+                request_id=record.request_id,
+                run_id=record.run_id,
+            )
         if awaiting is not None:
             status: Literal["awaiting_approval", "completed", "stopped"] = "awaiting_approval"
             ended_at = None
@@ -306,6 +821,7 @@ class AgentLoop:
             facts_line = " ".join(
                 "; ".join(f"{fact.key}={fact.value}" for fact in step_facts).splitlines()
             )
+            facts_line = str(self._redact_context_value(facts_line))
             if not facts_line:
                 facts_line = "(no facts)"
             self._state.add_memory(
@@ -343,6 +859,19 @@ class AgentLoop:
                 cache_read_tokens=cache_read_tokens,
                 cost_usd=float(cost_usd),
             )
+            if self._metrics is not None:
+                self._metrics.stop(stop_reason.value, len(steps), float(cost_usd))
+            self._log(
+                "stop",
+                request_id=record.request_id,
+                run_id=record.run_id,
+                reason=stop_reason.value,
+                steps=len(steps),
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cost_usd=float(cost_usd),
+                detail=detail,
+            )
         self._close_trace()
         return self._run_result(
             record.run_id,
@@ -365,6 +894,7 @@ class AgentLoop:
 
     async def _execute(self, record: RunRecord, steps: list[StepRecord]) -> RunResult:
         run_id = record.run_id
+        self._log_ids = (run_id, record.request_id)
         branch, task_type = self._route_from_record(record)
         state, seen, _, _, _ = restore_state(record, steps, branch, task_type)
         if steps:
@@ -390,14 +920,20 @@ class AgentLoop:
                 memory_facts = [
                     ConfirmedFact(
                         key=f"memory.{memory.memory_id}",
-                        value=memory.content,
+                        value=self._redact_context_value(memory.content),
                         source=f"memory:{memory.kind}",
                     )
                     for memory in self._state.memories_for_actor(record.actor_id, limit=5)
                 ]
                 confirmed_facts = memory_facts + step_facts
-                built = self._context_builder.build(
+                context_goal, confirmed_facts, action_log, turns = self._sanitize_context_inputs(
                     record.goal,
+                    confirmed_facts,
+                    action_log,
+                    turns,
+                )
+                built = self._context_builder.build(
+                    context_goal,
                     confirmed_facts,
                     action_log,
                     turns,
@@ -434,7 +970,41 @@ class AgentLoop:
                         f"{self._settings.max_context_tokens}",
                     )
 
-                response = await self._model_client.complete(request)
+                turn_span = self._start_span(
+                    "turn",
+                    trace_id=run_id,
+                    attributes={
+                        "run_id": run_id,
+                        "request_id": record.request_id,
+                        "step": step_number,
+                        "model": request.model,
+                    },
+                )
+                model_started = time.perf_counter()
+                try:
+                    response = await self._model_client.complete(request)
+                except BaseException as exc:
+                    self._end_span(
+                        turn_span,
+                        status="error",
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    raise
+                latency_ms = round((time.perf_counter() - model_started) * 1000, 2)
+                if turn_span is not None:
+                    turn_span.set_attribute("tokens_in", response.usage.tokens_in)
+                    turn_span.set_attribute("tokens_out", response.usage.tokens_out)
+                    turn_span.set_attribute("cost_usd", float(response.usage.cost_usd))
+                    turn_span.set_attribute("latency_ms", latency_ms)
+                    turn_span.set_attribute("proposal_count", len(response.batch.proposals))
+                    self._end_span(turn_span)
+                if self._metrics is not None:
+                    self._metrics.step(
+                        tokens_in=response.usage.tokens_in,
+                        tokens_out=response.usage.tokens_out,
+                        cost_usd=float(response.usage.cost_usd),
+                        latency_ms=latency_ms,
+                    )
                 self._trace_event(
                     "model_proposed",
                     step=step_number,
@@ -444,6 +1014,18 @@ class AgentLoop:
                     ],
                     text=response.batch.text,
                     usage=response.usage.model_dump(mode="json"),
+                )
+                self._log(
+                    "model_proposed",
+                    request_id=record.request_id,
+                    run_id=record.run_id,
+                    step=step_number,
+                    model=request.model,
+                    proposal_count=len(response.batch.proposals),
+                    tokens_in=response.usage.tokens_in,
+                    tokens_out=response.usage.tokens_out,
+                    cost_usd=float(response.usage.cost_usd),
+                    latency_ms=latency_ms,
                 )
 
                 proposals = list(response.batch.proposals)
@@ -480,6 +1062,26 @@ class AgentLoop:
                             runnable, timed_outcomes, strict=True
                         ):
                             results.append(outcome.result)
+                            if self._metrics is not None:
+                                self._metrics.tool_execution(
+                                    outcome.result.tool,
+                                    outcome.result.ok,
+                                    duration_ms,
+                                )
+                            self._log(
+                                "tool_executed",
+                                request_id=record.request_id,
+                                run_id=record.run_id,
+                                step=step_number,
+                                tool=outcome.result.tool,
+                                ok=outcome.result.ok,
+                                duration_ms=duration_ms,
+                                error_code=(
+                                    outcome.result.error.code
+                                    if outcome.result.error is not None
+                                    else None
+                                ),
+                            )
                             if (
                                 outcome.result.ok is False
                                 and outcome.result.error is not None
@@ -512,13 +1114,20 @@ class AgentLoop:
                                 awaiting_approval = outcome.awaiting_approval
                             if outcome.stop_reason is not None and stop_reason is None:
                                 stop_reason = outcome.stop_reason
+                                stop_detail = outcome.detail
 
+                stored_proposals = self._sanitize_proposals_for_storage(
+                    proposals,
+                    step=step_number,
+                    request_id=record.request_id,
+                    run_id=record.run_id,
+                )
                 step = StepRecord(
                     run_id=run_id,
                     step_no=len(steps) + 1,
                     ctx_hash=built.ctx_hash,
                     prefix_hash=built.prefix_hash,
-                    proposals=proposals,
+                    proposals=stored_proposals,
                     results=results,
                     tokens_in=response.usage.tokens_in,
                     tokens_out=response.usage.tokens_out,
@@ -659,7 +1268,42 @@ class AgentLoop:
             payment=payment,
             now=now,
         )
-        decision = evaluate(proposal, ctx, self._policy)
+        gate_span = self._start_span(
+            "gate",
+            trace_id=state.run_id,
+            attributes={
+                "run_id": state.run_id,
+                "request_id": state.request_id,
+                "step": state.step_no,
+                "proposal_id": proposal.id,
+                "tool": proposal.tool,
+            },
+        )
+        try:
+            decision = evaluate(proposal, ctx, self._policy)
+        except BaseException as exc:
+            self._end_span(
+                gate_span,
+                status="error",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+        if gate_span is not None:
+            gate_span.set_attribute("decision", decision.decision.value)
+            gate_span.set_attribute("check", decision.check)
+            self._end_span(gate_span)
+        if self._metrics is not None:
+            self._metrics.gate_decision(decision.decision.value, decision.check)
+        self._log(
+            "gate_decided",
+            request_id=state.request_id,
+            run_id=state.run_id,
+            step=state.step_no,
+            proposal_id=proposal.id,
+            tool=proposal.tool,
+            decision=decision.decision.value,
+            check=decision.check,
+        )
         if count_proposal and proposal.tool in WRITE_TOOLS:
             state.write_proposals += 1
         return decision
@@ -743,11 +1387,37 @@ class AgentLoop:
             )
 
         if isinstance(args, FinishArgs):
+            summary, actions_taken, blocked, blocked_code = self._sanitize_finish_output(
+                args.summary,
+                list(args.actions_taken),
+                state,
+            )
+            if blocked:
+                result = ToolResult(
+                    proposal_id=proposal.id,
+                    tool="finish",
+                    ok=False,
+                    data={"summary": summary, "actions_taken": actions_taken},
+                    error=ToolError(
+                        code="guardrail_blocked",
+                        message=f"Output blocked by guardrail ({blocked_code}).",
+                        try_next=(
+                            "Finish with a summary that avoids blocked content and required "
+                            "citations missing."
+                        ),
+                    ),
+                )
+                return _ActResult(
+                    result,
+                    StopReason.error,
+                    gate=decision,
+                    detail=f"output blocked by guardrail: {blocked_code}",
+                )
             result = ToolResult(
                 proposal_id=proposal.id,
                 tool="finish",
                 ok=True,
-                data=args.model_dump(),
+                data={"summary": summary, "actions_taken": actions_taken},
             )
             return _ActResult(result, StopReason.completed, gate=decision)
         if isinstance(args, AskHumanArgs):
@@ -780,6 +1450,7 @@ class AgentLoop:
                 ok=True,
                 data={"answer": self._human_answer},
             )
+            result = self._sanitize_tool_result(result, state)
             return _ActResult(result, gate=decision)
         return await self._execute_proposal(proposal, args, state, decision)
 
@@ -796,14 +1467,48 @@ class AgentLoop:
             actor_id=state.actor_id,
             step_no=state.step_no,
         )
-        execution = await self._executor.execute(
-            proposal,
-            args,
-            write_ctx,
-            known_customer=state.customer_for,
+        tool_span = self._start_span(
+            "tool",
+            trace_id=state.run_id,
+            attributes={
+                "run_id": state.run_id,
+                "request_id": state.request_id,
+                "step": state.step_no,
+                "tool": proposal.tool,
+                "proposal_id": proposal.id,
+            },
         )
+        tool_started = time.perf_counter()
+        try:
+            execution = await self._executor.execute(
+                proposal,
+                args,
+                write_ctx,
+                known_customer=state.customer_for,
+            )
+        except BaseException as exc:
+            self._end_span(
+                tool_span,
+                status="error",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+        tool_duration_ms = round((time.perf_counter() - tool_started) * 1000, 2)
+        if tool_span is not None:
+            tool_span.set_attribute("duration_ms", tool_duration_ms)
+            tool_span.set_attribute("ok", execution.result.ok)
+            if execution.result.ok:
+                self._end_span(tool_span)
+            else:
+                error_code = (
+                    execution.result.error.code
+                    if execution.result.error is not None
+                    else "tool_error"
+                )
+                tool_span.set_attribute("error_code", error_code)
+                self._end_span(tool_span, status="error", error=error_code)
         state.record_observation(execution)
-        result = execution.result
+        result = self._sanitize_tool_result(execution.result, state)
         if result.ok and result.tool == "issue_refund":
             state.writes_executed += 1
             receipt = result.receipt or result.data or {}
@@ -849,6 +1554,17 @@ class AgentLoop:
         )
         self._trace_event(
             "approval_decided",
+            approval_id=approval.approval_id,
+            decision=outcome.decision,
+            approver_id=outcome.approver_id,
+        )
+        if self._metrics is not None:
+            self._metrics.approval(outcome.decision)
+        self._log(
+            "approval_decided",
+            request_id=state.request_id,
+            run_id=state.run_id,
+            step=state.step_no,
             approval_id=approval.approval_id,
             decision=outcome.decision,
             approver_id=outcome.approver_id,

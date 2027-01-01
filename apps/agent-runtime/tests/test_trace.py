@@ -173,7 +173,7 @@ async def test_featured_run_emits_all_event_types_with_valid_schema(
     assert trace_path.exists()
     events = load_trace(trace_path)
     names = {event["event"] for event in events}
-    assert names == set(EVENT_REQUIRED_FIELDS)
+    assert names == set(EVENT_REQUIRED_FIELDS) - {"guardrail_decided", "dlp_redacted"}
     for event in events:
         assert event["run_id"] == run_id
         assert validate_event(event) == []
@@ -238,7 +238,7 @@ async def test_schema_validates_every_event_across_all_scripted_scenarios(
         assert events
         all_events.extend(events)
     names = {event["event"] for event in all_events}
-    assert names == set(EVENT_REQUIRED_FIELDS)
+    assert names == set(EVENT_REQUIRED_FIELDS) - {"guardrail_decided", "dlp_redacted"}
     assert len(all_events) > 0
     for event in all_events:
         assert validate_event(event) == []
