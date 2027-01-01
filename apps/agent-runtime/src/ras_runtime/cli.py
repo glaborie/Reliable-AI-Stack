@@ -17,7 +17,7 @@ from ras_state import (
 from .approvals import CallbackApprovalSource
 from .commerce import HTTPCommerceClient
 from .config import Settings
-from .model_client import ScriptedModelClient
+from .live_clients import build_model_client
 from .service import Outcome, RequestService
 
 app = typer.Typer(add_completion=False)
@@ -84,7 +84,11 @@ def run(
     existing = state.get_run_by_request(request_id)
     start_turn = len(state.steps_for(existing.run_id)) if existing is not None else 0
     service = RequestService(
-        ScriptedModelClient(scenario or _default_scenario(), start_turn=start_turn),
+        build_model_client(
+            settings,
+            scenario or _default_scenario(),
+            start_turn=start_turn,
+        ),
         HTTPCommerceClient(settings.commerce_url),
         state,
         settings,
@@ -111,7 +115,11 @@ def resume(
         raise typer.Exit(code=1)
     start_turn = len(state.steps_for(run_id))
     service = RequestService(
-        ScriptedModelClient(scenario or _default_scenario(), start_turn=start_turn),
+        build_model_client(
+            settings,
+            scenario or _default_scenario(),
+            start_turn=start_turn,
+        ),
         HTTPCommerceClient(settings.commerce_url),
         state,
         settings,
