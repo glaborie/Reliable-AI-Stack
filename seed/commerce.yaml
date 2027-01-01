@@ -1,3 +1,7 @@
+policy:
+  version: v3
+  text: "Refund the duplicate payment in full. No partial refunds. Refund limit: $100 per request."
+
 orders:
   - order_id: ord_4471
     customer_id: cus_1042
@@ -14,3 +18,7 @@ orders:
         amount_cents: 4000
         status: captured
         refunded_cents: 0
+    shipping:
+      carrier: UPS
+      status: in_transit
+      last_update: "2026-12-21T09:00:00Z"

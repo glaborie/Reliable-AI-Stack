@@ -9,6 +9,7 @@ from ras_runtime.commerce import HTTPCommerceClient
 from ras_runtime.config import Settings
 from ras_runtime.loop import AgentLoop
 from ras_runtime.model_client import ScriptedModelClient
+from ras_runtime.service import RequestService
 from ras_runtime.store import InMemoryStore
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -39,3 +40,25 @@ async def test_featured_read_only_run_over_http(tmp_path: Path) -> None:
     assert lookup.data["order_id"] == "ord_4471"
     assert lookup.data["total_cents"] == 8000
     assert result.steps[1].results[0].tool == "finish"
+
+
+async def test_order_status_workflow_over_http(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "commerce.db")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        commerce = HTTPCommerceClient("http://commerce-mock", client=client)
+        service = RequestService(
+            ScriptedModelClient(ROOT / "seed" / "scripted" / "empty.json"),
+            commerce,
+            InMemoryStore(),
+            Settings(),
+        )
+        outcome = await service.handle("req_status", "cus_1042", "Where is my order ord_4471?")
+
+    assert outcome.route.branch.value == "fixed_workflow"
+    assert outcome.stop_reason == StopReason.completed
+    assert outcome.agent_ran is False
+    assert outcome.answer is not None
+    assert "ord_4471" in outcome.answer
+    assert "UPS" in outcome.answer

@@ -11,7 +11,9 @@ from fastapi import FastAPI, HTTPException
 
 _SCHEMA = """
 DROP TABLE IF EXISTS payments;
+DROP TABLE IF EXISTS shipping;
 DROP TABLE IF EXISTS orders;
+DROP TABLE IF EXISTS policy;
 CREATE TABLE orders (
     order_id TEXT PRIMARY KEY,
     customer_id TEXT NOT NULL,
@@ -26,6 +28,16 @@ CREATE TABLE payments (
     amount_cents INTEGER NOT NULL,
     status TEXT NOT NULL,
     refunded_cents INTEGER NOT NULL
+);
+CREATE TABLE shipping (
+    order_id TEXT PRIMARY KEY REFERENCES orders(order_id),
+    carrier TEXT NOT NULL,
+    status TEXT NOT NULL,
+    last_update TEXT NOT NULL
+);
+CREATE TABLE policy (
+    version TEXT PRIMARY KEY,
+    text TEXT NOT NULL
 );
 """
 
@@ -63,6 +75,12 @@ def seed_database(db_path: str | Path, seed_path: str | Path | None = None) -> N
     db.parent.mkdir(parents=True, exist_ok=True)
     with closing(_connect(db)) as connection, connection:
         connection.executescript(_SCHEMA)
+        policy = payload.get("policy")
+        if policy is not None:
+            connection.execute(
+                "INSERT INTO policy (version, text) VALUES (?, ?)",
+                (policy["version"], policy["text"]),
+            )
         for order in payload["orders"]:
             connection.execute(
                 "INSERT INTO orders (order_id, customer_id, status, items_summary, "
@@ -88,6 +106,18 @@ def seed_database(db_path: str | Path, seed_path: str | Path | None = None) -> N
                         payment["refunded_cents"],
                     ),
                 )
+            shipping = order.get("shipping")
+            if shipping is not None:
+                connection.execute(
+                    "INSERT INTO shipping (order_id, carrier, status, last_update) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        order["order_id"],
+                        shipping["carrier"],
+                        shipping["status"],
+                        shipping["last_update"],
+                    ),
+                )
 
 
 def create_app(db_path: str | Path | None = None, seed_path: str | Path | None = None) -> FastAPI:
@@ -98,6 +128,25 @@ def create_app(db_path: str | Path | None = None, seed_path: str | Path | None =
     @api.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @api.get("/policy")
+    def get_policy() -> dict[str, Any]:
+        with closing(_connect(resolved_db)) as connection:
+            row = connection.execute("SELECT version, text FROM policy LIMIT 1").fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="No policy seeded.")
+        return dict(row)
+
+    @api.get("/orders/{order_id}/shipping")
+    def get_shipping(order_id: str) -> dict[str, Any]:
+        with closing(_connect(resolved_db)) as connection:
+            row = connection.execute(
+                "SELECT order_id, carrier, status, last_update FROM shipping WHERE order_id = ?",
+                (order_id,),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"No shipping for order `{order_id}`.")
+        return dict(row)
 
     @api.get("/orders/{order_id}")
     def get_order(order_id: str) -> dict[str, Any]:

@@ -1,0 +1,9 @@
+{
+  "turns": [
+    {
+      "proposals": [],
+      "text": "Refunds cover the duplicate payment in full, with a $100 limit per request (policy:v3).",
+      "usage": { "tokens_in": 30, "tokens_out": 15 }
+    }
+  ]
+}
