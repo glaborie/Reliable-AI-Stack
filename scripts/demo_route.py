@@ -6,11 +6,11 @@ from pathlib import Path
 
 import httpx
 from ras_commerce_mock.app import create_app
-from ras_contracts import ModelRequest, ModelResponse
 from ras_runtime.commerce import HTTPCommerceClient
 from ras_runtime.config import Settings
 from ras_runtime.model_client import ScriptedModelClient
 from ras_runtime.service import RequestService
+from ras_runtime.test_support import CountingModelClient
 from ras_state import InMemoryStateStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,16 +26,6 @@ REQUESTS = [
         SCRIPTED / "featured_read_only.json",
     ),
 ]
-
-
-class CountingModelClient:
-    def __init__(self, inner: ScriptedModelClient) -> None:
-        self._inner = inner
-        self.calls = 0
-
-    async def complete(self, req: ModelRequest) -> ModelResponse:
-        self.calls += 1
-        return await self._inner.complete(req)
 
 
 async def run_demo() -> None:
