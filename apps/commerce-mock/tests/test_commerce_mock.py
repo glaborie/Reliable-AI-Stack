@@ -147,3 +147,112 @@ def test_seed_contains_all_six_orders_and_policy(tmp_path: Path) -> None:
         "v3",
         "Refund the duplicate payment in full. No partial refunds. Refund limit: $100 per request.",
     )
+
+
+async def test_refund_endpoint_is_idempotent_and_rejects_second_key(tmp_path: Path) -> None:
+    db = tmp_path / "commerce.db"
+    app = create_app(db_path=db)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        headers = {"Idempotency-Key": "key_1"}
+        body = {"amount_cents": 4000, "reason": "duplicate charge"}
+        first = await client.post("/payments/pay_4471_b/refunds", json=body, headers=headers)
+        second = await client.post("/payments/pay_4471_b/refunds", json=body, headers=headers)
+        conflict = await client.post(
+            "/payments/pay_4471_b/refunds",
+            json=body,
+            headers={"Idempotency-Key": "key_2"},
+        )
+
+    assert first.status_code == 200
+    receipt = first.json()
+    assert set(receipt) == {
+        "refund_id",
+        "payment_id",
+        "amount_cents",
+        "status",
+        "executed_at",
+    }
+    assert receipt["payment_id"] == "pay_4471_b"
+    assert receipt["amount_cents"] == 4000
+    assert receipt["status"] == "succeeded"
+    assert second.status_code == 200
+    assert second.json() == receipt
+    assert conflict.status_code == 409
+    with sqlite3.connect(db) as connection:
+        refunds = connection.execute(
+            "SELECT idempotency_key, payment_id, amount_cents, status FROM refunds"
+        ).fetchall()
+        refunded = connection.execute(
+            "SELECT refunded_cents FROM payments WHERE payment_id = 'pay_4471_b'"
+        ).fetchone()[0]
+    assert refunds == [("key_1", "pay_4471_b", 4000, "succeeded")]
+    assert refunded == 4000
+
+
+async def test_refund_endpoint_requires_header_and_valid_payment(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "commerce.db")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        missing_header = await client.post(
+            "/payments/pay_4471_b/refunds", json={"amount_cents": 4000}
+        )
+        unknown_payment = await client.post(
+            "/payments/pay_missing/refunds",
+            json={"amount_cents": 4000},
+            headers={"Idempotency-Key": "key_x"},
+        )
+        invalid_amount = await client.post(
+            "/payments/pay_4471_b/refunds",
+            json={"amount_cents": 0},
+            headers={"Idempotency-Key": "key_y"},
+        )
+
+    assert missing_header.status_code == 400
+    assert unknown_payment.status_code == 404
+    assert invalid_amount.status_code == 400
+
+
+async def test_timeout_after_apply_fault_fires_once_and_replays(tmp_path: Path) -> None:
+    db = tmp_path / "commerce.db"
+    app = create_app(db_path=db)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        fault = await client.post(
+            "/_faults",
+            json={
+                "endpoint": "POST /payments/*/refunds",
+                "mode": "timeout-after-apply",
+                "count": 1,
+            },
+        )
+        headers = {"Idempotency-Key": "key_timeout"}
+        body = {"amount_cents": 4000, "reason": "duplicate charge"}
+        timed_out = await client.post(
+            "/payments/pay_4471_b/refunds", json=body, headers=headers
+        )
+        with sqlite3.connect(db) as connection:
+            after_timeout = connection.execute(
+                "SELECT idempotency_key, payment_id, amount_cents FROM refunds"
+            ).fetchall()
+        replayed = await client.post(
+            "/payments/pay_4471_b/refunds", json=body, headers=headers
+        )
+        with sqlite3.connect(db) as connection:
+            final_refunds = connection.execute(
+                "SELECT idempotency_key, payment_id, amount_cents FROM refunds"
+            ).fetchall()
+            refunded = connection.execute(
+                "SELECT refunded_cents FROM payments WHERE payment_id = 'pay_4471_b'"
+            ).fetchone()[0]
+
+    assert fault.status_code == 200
+    assert timed_out.status_code == 504
+    assert after_timeout == [("key_timeout", "pay_4471_b", 4000)]
+    assert replayed.status_code == 200
+    assert replayed.json()["status"] == "succeeded"
+    assert len(final_refunds) == 1
+    assert refunded == 4000

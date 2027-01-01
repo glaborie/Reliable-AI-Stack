@@ -96,6 +96,17 @@ class InMemoryCommerce:
         self.policy_calls += 1
         return POLICY
 
+    async def refund(
+        self, payment_id: str, amount_cents: int, reason: str, idempotency_key: str
+    ) -> dict[str, Any]:
+        return {
+            "refund_id": f"ref_{payment_id}",
+            "payment_id": payment_id,
+            "amount_cents": amount_cents,
+            "status": "succeeded",
+            "executed_at": "2027-01-01T00:00:00Z",
+        }
+
 
 async def test_human_branch_needs_human_without_model_call() -> None:
     model = CountingModelClient(ScriptedModelClient(SCRIPTED / "empty.json"))

@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import httpx
 from ras_commerce_mock.app import create_app
 from ras_contracts import StopReason
+from ras_runtime.approvals import FixedApprovalSource
 from ras_runtime.commerce import HTTPCommerceClient
 from ras_runtime.config import Settings
 from ras_runtime.loop import AgentLoop
 from ras_runtime.model_client import ScriptedModelClient
 from ras_runtime.service import RequestService
 from ras_runtime.store import InMemoryStore
+from ras_state import InMemoryStateStore, derive_idempotency_key
 
 ROOT = Path(__file__).resolve().parents[3]
 SCENARIO = ROOT / "seed" / "scripted" / "featured_read_only.json"
@@ -91,3 +94,101 @@ async def test_read_investigation_over_http(tmp_path: Path) -> None:
     policy = first.results[1]
     assert policy.data is not None
     assert policy.data["policy_version"] == "v3"
+
+
+async def test_featured_approved_refund_over_http(tmp_path: Path) -> None:
+    db = tmp_path / "commerce.db"
+    app = create_app(db_path=db)
+    state = InMemoryStateStore()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        service = RequestService(
+            ScriptedModelClient(ROOT / "seed" / "scripted" / "featured_refund.json"),
+            HTTPCommerceClient("http://commerce-mock", client=client),
+            InMemoryStore(),
+            Settings(),
+            state=state,
+            approval_source=FixedApprovalSource("approved", "appr_001"),
+        )
+        outcome = await service.handle("req_demo_0001", "cus_1042", GOAL)
+
+    assert outcome.route.branch.value == "agent"
+    assert outcome.stop_reason == StopReason.completed
+    assert outcome.run is not None
+    assert len(outcome.run.steps) == 4
+    refund_result = outcome.run.steps[2].results[0]
+    assert refund_result.ok is True
+    assert refund_result.receipt is not None
+    assert refund_result.receipt["payment_id"] == "pay_4471_b"
+    assert refund_result.receipt["amount_cents"] == 4000
+    assert refund_result.receipt["status"] == "succeeded"
+    key = derive_idempotency_key("req_demo_0001", "pay_4471_b", 4000)
+    entries = state.ledger_entries()
+    assert len(entries) == 1
+    assert entries[0].status == "succeeded"
+    assert entries[0].idempotency_key == key
+    approvals = state.approvals_for_run(outcome.run.run_id)
+    assert len(approvals) == 1
+    assert approvals[0].status == "approved"
+    assert approvals[0].approver_id == "appr_001"
+    with sqlite3.connect(db) as connection:
+        refunds = connection.execute(
+            "SELECT idempotency_key, payment_id, amount_cents, status FROM refunds"
+        ).fetchall()
+        refunded = connection.execute(
+            "SELECT refunded_cents FROM payments WHERE payment_id = 'pay_4471_b'"
+        ).fetchone()[0]
+    assert refunds == [(key, "pay_4471_b", 4000, "succeeded")]
+    assert refunded == 4000
+
+
+async def test_timeout_then_retry_over_http(tmp_path: Path) -> None:
+    db = tmp_path / "commerce.db"
+    app = create_app(db_path=db)
+    state = InMemoryStateStore()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        fault = await client.post(
+            "/_faults",
+            json={
+                "endpoint": "POST /payments/*/refunds",
+                "mode": "timeout-after-apply",
+                "count": 1,
+            },
+        )
+        assert fault.status_code == 200
+        service = RequestService(
+            ScriptedModelClient(ROOT / "seed" / "scripted" / "timeout_retry.json"),
+            HTTPCommerceClient("http://commerce-mock", client=client),
+            InMemoryStore(),
+            Settings(ledger_pending_ttl_seconds=0),
+            state=state,
+            approval_source=FixedApprovalSource("approved", "appr_001"),
+        )
+        outcome = await service.handle("req_demo_0001", "cus_1042", GOAL)
+
+    assert outcome.stop_reason == StopReason.completed
+    assert outcome.run is not None
+    assert len(outcome.run.steps) == 5
+    first_attempt = outcome.run.steps[2].results[0]
+    assert first_attempt.ok is False
+    assert first_attempt.error is not None
+    assert first_attempt.error.code == "timeout"
+    retry = outcome.run.steps[3].results[0]
+    assert retry.ok is True
+    assert retry.receipt is not None
+    assert retry.receipt["status"] == "succeeded"
+    entries = state.ledger_entries()
+    assert len(entries) == 1
+    assert entries[0].status == "succeeded"
+    with sqlite3.connect(db) as connection:
+        refunds = connection.execute(
+            "SELECT payment_id, amount_cents, status FROM refunds"
+        ).fetchall()
+        refunded = connection.execute(
+            "SELECT refunded_cents FROM payments WHERE payment_id = 'pay_4471_b'"
+        ).fetchone()[0]
+    assert refunds == [("pay_4471_b", 4000, "succeeded")]
+    assert refunded == 4000

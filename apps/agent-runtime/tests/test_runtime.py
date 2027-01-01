@@ -74,6 +74,17 @@ class InMemoryCommerce:
     async def get_refund_policy(self) -> dict[str, Any]:
         return {"version": "v3", "text": "Refund the duplicate payment in full."}
 
+    async def refund(
+        self, payment_id: str, amount_cents: int, reason: str, idempotency_key: str
+    ) -> dict[str, Any]:
+        return {
+            "refund_id": f"ref_{payment_id}",
+            "payment_id": payment_id,
+            "amount_cents": amount_cents,
+            "status": "succeeded",
+            "executed_at": "2027-01-01T00:00:00Z",
+        }
+
 
 class RecordingScripted(ScriptedModelClient):
     def __init__(self, path: Path) -> None:
@@ -238,12 +249,42 @@ def test_cli_run_reaches_completed(monkeypatch: pytest.MonkeyPatch) -> None:
             return {"version": "v3", "text": "refund policy"}
 
         async def list_payments(self, order_id: str) -> list[dict[str, Any]]:
-            return []
+            return [
+                {
+                    "payment_id": "pay_4471_b",
+                    "amount_cents": 4000,
+                    "status": "captured",
+                    "refunded_cents": 0,
+                }
+            ]
+
+        async def refund(
+            self, payment_id: str, amount_cents: int, reason: str, idempotency_key: str
+        ) -> dict[str, Any]:
+            return {
+                "refund_id": f"ref_{payment_id}",
+                "payment_id": payment_id,
+                "amount_cents": amount_cents,
+                "status": "succeeded",
+                "executed_at": "2027-01-01T00:00:00Z",
+            }
 
     monkeypatch.setattr(cli_module, "HTTPCommerceClient", lambda base_url: FakeCommerce())
     result = CliRunner().invoke(
         cli_module.app,
-        ["run", "--request-id", "req_demo_0001", "--actor", "cus_1042", "--goal", GOAL],
+        [
+            "run",
+            "--request-id",
+            "req_demo_0001",
+            "--actor",
+            "cus_1042",
+            "--goal",
+            GOAL,
+            "--approver",
+            "appr_001",
+            "--approval-answer",
+            "yes",
+        ],
     )
     assert result.exit_code == 0
     assert "stop_reason=completed" in result.stdout

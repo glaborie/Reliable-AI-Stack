@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import asyncio
+import fnmatch
 import os
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
 
 _SCHEMA = """
+DROP TABLE IF EXISTS refunds;
 DROP TABLE IF EXISTS payments;
 DROP TABLE IF EXISTS shipping;
 DROP TABLE IF EXISTS orders;
@@ -29,6 +34,14 @@ CREATE TABLE payments (
     status TEXT NOT NULL,
     refunded_cents INTEGER NOT NULL
 );
+CREATE TABLE refunds (
+    idempotency_key TEXT PRIMARY KEY,
+    refund_id TEXT NOT NULL UNIQUE,
+    payment_id TEXT NOT NULL REFERENCES payments(payment_id),
+    amount_cents INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    executed_at TEXT NOT NULL
+);
 CREATE TABLE shipping (
     order_id TEXT PRIMARY KEY REFERENCES orders(order_id),
     carrier TEXT NOT NULL,
@@ -40,6 +53,17 @@ CREATE TABLE policy (
     text TEXT NOT NULL
 );
 """
+
+
+class RefundBody(BaseModel):
+    amount_cents: int
+    reason: str | None = None
+
+
+class FaultBody(BaseModel):
+    endpoint: str
+    mode: str
+    count: int = 1
 
 
 def _repo_root() -> Path:
@@ -120,14 +144,41 @@ def seed_database(db_path: str | Path, seed_path: str | Path | None = None) -> N
                 )
 
 
+def _receipt_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "refund_id": row["refund_id"],
+        "payment_id": row["payment_id"],
+        "amount_cents": row["amount_cents"],
+        "status": row["status"],
+        "executed_at": row["executed_at"],
+    }
+
+
 def create_app(db_path: str | Path | None = None, seed_path: str | Path | None = None) -> FastAPI:
     resolved_db = Path(db_path) if db_path is not None else default_db_path()
     seed_database(resolved_db, seed_path)
+    faults: list[dict[str, Any]] = []
     api = FastAPI(title="ras-commerce-mock")
+
+    def consume_fault(method: str, path: str) -> str | None:
+        for fault in faults:
+            if fault["count"] <= 0:
+                continue
+            target = f"{method} {path}"
+            if not fnmatch.fnmatchcase(target, str(fault["endpoint"])):
+                continue
+            fault["count"] -= 1
+            return str(fault["mode"])
+        return None
 
     @api.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @api.post("/_faults")
+    def add_fault(fault: FaultBody) -> dict[str, Any]:
+        faults.append(fault.model_dump())
+        return {"faults": list(faults)}
 
     @api.get("/policy")
     def get_policy() -> dict[str, Any]:
@@ -180,6 +231,89 @@ def create_app(db_path: str | Path | None = None, seed_path: str | Path | None =
             "truncated": False,
             "total": len(payments),
         }
+
+    @api.post("/payments/{payment_id}/refunds")
+    async def create_refund(
+        payment_id: str,
+        body: RefundBody,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        if not idempotency_key:
+            raise HTTPException(status_code=400, detail="Idempotency-Key header is required.")
+        mode = consume_fault("POST", f"/payments/{payment_id}/refunds")
+        if mode == "timeout-before-apply":
+            raise HTTPException(status_code=504, detail="Refund request timed out before apply.")
+        if mode == "error-500-once":
+            raise HTTPException(status_code=500, detail="Injected server error.")
+        if mode is not None and mode.startswith("slow:"):
+            await asyncio.sleep(int(mode.split(":", 1)[1]) / 1000)
+
+        with closing(_connect(resolved_db)) as connection, connection:
+            payment = connection.execute(
+                "SELECT payment_id, amount_cents, refunded_cents FROM payments "
+                "WHERE payment_id = ?",
+                (payment_id,),
+            ).fetchone()
+            if payment is None:
+                raise HTTPException(status_code=404, detail=f"No payment `{payment_id}`.")
+            existing = connection.execute(
+                "SELECT refund_id, payment_id, amount_cents, status, executed_at "
+                "FROM refunds WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["payment_id"] != payment_id
+                    or existing["amount_cents"] != body.amount_cents
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Idempotency-Key already used for a different refund.",
+                    )
+                receipt = _receipt_from_row(existing)
+            else:
+                remaining = int(payment["amount_cents"]) - int(payment["refunded_cents"])
+                if remaining <= 0 or int(payment["refunded_cents"]) > 0:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Payment `{payment_id}` is already refunded.",
+                    )
+                if body.amount_cents < 1 or body.amount_cents > remaining:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Refund amount must be between 1 and {remaining} cents "
+                            f"for payment `{payment_id}`."
+                        ),
+                    )
+                refund_id = f"ref_{payment_id}_{idempotency_key[:8]}"
+                executed_at = datetime.now(UTC).isoformat()
+                connection.execute(
+                    "INSERT INTO refunds (idempotency_key, refund_id, payment_id, "
+                    "amount_cents, status, executed_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        idempotency_key,
+                        refund_id,
+                        payment_id,
+                        body.amount_cents,
+                        "succeeded",
+                        executed_at,
+                    ),
+                )
+                connection.execute(
+                    "UPDATE payments SET refunded_cents = refunded_cents + ? WHERE payment_id = ?",
+                    (body.amount_cents, payment_id),
+                )
+                receipt = {
+                    "refund_id": refund_id,
+                    "payment_id": payment_id,
+                    "amount_cents": body.amount_cents,
+                    "status": "succeeded",
+                    "executed_at": executed_at,
+                }
+        if mode == "timeout-after-apply":
+            raise HTTPException(status_code=504, detail="Refund applied but response timed out.")
+        return receipt
 
     return api
 

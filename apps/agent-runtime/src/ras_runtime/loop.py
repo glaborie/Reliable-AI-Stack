@@ -30,6 +30,13 @@ from ras_contracts import (
     ToolResult,
     ToolSchema,
 )
+from ras_state import (
+    Approvals,
+    ApprovalSource,
+    InMemoryStateStore,
+    LedgerExecutor,
+    StateStore,
+)
 
 from .commerce import CommerceClient, CommerceError, OrderNotFound
 from .config import Settings
@@ -40,6 +47,7 @@ from .store import StepRecord, Store
 MAX_PROPOSALS_PER_BATCH = 4
 MAX_LIST_ITEMS = 20
 FINAL_STEP_TOOLS = ("finish", "ask_human")
+RETRYABLE_ERROR_CODES = frozenset({"timeout", "in_progress", "tool_error"})
 
 ORDER_FIELDS = ("order_id", "customer_id", "status", "items_summary", "total_cents", "created_at")
 PAYMENT_FIELDS = ("payment_id", "amount_cents", "status", "refunded_cents")
@@ -133,6 +141,7 @@ class _RunState:
     write_proposals: int = 0
     writes_executed: int = 0
     run_refunded_cents: int = 0
+    step_no: int = 0
 
 
 def _hash_messages(messages: list[Message]) -> str:
@@ -198,6 +207,8 @@ class AgentLoop:
         settings: Settings,
         human_answer: str | None = None,
         sink: EventSink | None = None,
+        state: StateStore | None = None,
+        approval_source: ApprovalSource | None = None,
     ) -> None:
         self._model_client = model_client
         self._commerce = commerce
@@ -206,6 +217,14 @@ class AgentLoop:
         self._human_answer = human_answer
         self._sink = sink
         self._policy = PolicyConfig.from_settings(settings)
+        self._state = state if state is not None else InMemoryStateStore()
+        self._approvals = Approvals(self._state)
+        self._ledger = LedgerExecutor(
+            self._state,
+            commerce,
+            pending_ttl_seconds=settings.ledger_pending_ttl_seconds,
+        )
+        self._approval_source = approval_source
 
     async def run(
         self,
@@ -304,11 +323,22 @@ class AgentLoop:
                         seen.add(key)
                         runnable.append(proposal)
                     if runnable:
+                        state.step_no = len(steps) + 1
                         outcomes = await asyncio.gather(
                             *(self._act(proposal, set(tool_names), state) for proposal in runnable)
                         )
-                        for outcome in outcomes:
+                        for proposal_item, outcome in zip(runnable, outcomes, strict=True):
                             results.append(outcome.result)
+                            if (
+                                outcome.result.ok is False
+                                and outcome.result.error is not None
+                                and outcome.result.error.code in RETRYABLE_ERROR_CODES
+                            ):
+                                key = (
+                                    proposal_item.tool,
+                                    json.dumps(proposal_item.args, sort_keys=True, default=str),
+                                )
+                                seen.discard(key)
                             if outcome.gate is not None:
                                 gate_decisions.append(outcome.gate)
                                 self._emit_gate(outcome.gate, len(steps) + 1)
@@ -400,7 +430,15 @@ class AgentLoop:
             ]
         return None
 
-    def _gate_decision(self, proposal: Proposal, state: _RunState) -> GateDecision:
+    def _gate_decision(
+        self,
+        proposal: Proposal,
+        state: _RunState,
+        *,
+        count_proposal: bool = True,
+        write_proposals_count: int | None = None,
+    ) -> GateDecision:
+        now = datetime.now(UTC)
         payment: PaymentSnapshot | None = None
         if proposal.tool == "issue_refund" and isinstance(proposal.args, dict):
             payment_id = proposal.args.get("payment_id")
@@ -414,13 +452,16 @@ class AgentLoop:
             request_id=state.request_id,
             run_refunded_cents=state.run_refunded_cents,
             writes_executed_this_run=state.writes_executed,
-            write_proposals_last_minute=state.write_proposals,
+            write_proposals_last_minute=(
+                state.write_proposals if write_proposals_count is None else write_proposals_count
+            ),
+            approved_hashes=self._approvals.approved_hashes(state.run_id, now),
             writes_disabled=self._settings.writes_disabled,
             payment=payment,
-            now=datetime.now(UTC),
+            now=now,
         )
         decision = evaluate(proposal, ctx, self._policy)
-        if proposal.tool in WRITE_TOOLS:
+        if count_proposal and proposal.tool in WRITE_TOOLS:
             state.write_proposals += 1
         return decision
 
@@ -462,6 +503,9 @@ class AgentLoop:
                 gate=decision,
             )
         if decision.decision == GateDecisionType.require_approval:
+            resolved = await self._resolve_approval(proposal, decision, state)
+            if resolved is not None:
+                return resolved
             return _ActResult(
                 _error(
                     proposal,
@@ -473,16 +517,7 @@ class AgentLoop:
                 awaiting_approval=decision.approval,
             )
         if proposal.tool in WRITE_TOOLS:
-            # shortcut: allowed writes are stubbed until the Ledger slice (#6) executes them.
-            return _ActResult(
-                _error(
-                    proposal,
-                    "not_implemented",
-                    f"`{proposal.tool}` is allowed but write execution is not enabled yet.",
-                    "Finish with a summary and actions_taken.",
-                ),
-                gate=decision,
-            )
+            return await self._execute_write(proposal, state, decision)
 
         try:
             args = args_model.model_validate(proposal.args)
@@ -542,6 +577,123 @@ class AgentLoop:
             return _ActResult(await self._list_payments(proposal, args, state), gate=decision)
         assert isinstance(args, GetRefundPolicyArgs)
         return _ActResult(await self._get_refund_policy(proposal), gate=decision)
+
+    async def _resolve_approval(
+        self,
+        proposal: Proposal,
+        decision: GateDecision,
+        state: _RunState,
+    ) -> _ActResult | None:
+        approval = decision.approval
+        if approval is None:
+            return None
+        self._approvals.request(approval, run_id=state.run_id, now=datetime.now(UTC))
+        if self._approval_source is None:
+            return None
+        answer = await self._approval_source.decide(approval, actor_id=state.actor_id)
+        if answer is None:
+            return None
+        decision_label, approver_id = answer
+        outcome = self._approvals.decide(
+            approval.approval_id,
+            approver_id=approver_id,
+            decision=decision_label,
+            actor_id=state.actor_id,
+            now=datetime.now(UTC),
+        )
+        if outcome.decision == "approved":
+            prior_writes = max(state.write_proposals - 1, 0)
+            redecision = self._gate_decision(
+                proposal,
+                state,
+                count_proposal=False,
+                write_proposals_count=prior_writes,
+            )
+            if redecision.decision == GateDecisionType.allow:
+                return await self._execute_write(proposal, state, redecision)
+            return _ActResult(
+                _error(
+                    proposal,
+                    "approval_expired",
+                    "Approval is no longer valid for this refund.",
+                    "Finish explaining that a new approval is required.",
+                ),
+                gate=redecision,
+            )
+        if outcome.decision == "denied":
+            return _ActResult(
+                _error(
+                    proposal,
+                    "approval_denied",
+                    "The refund was denied by the approver.",
+                    "Finish explaining to the customer that the refund was not approved.",
+                ),
+                gate=decision,
+            )
+        return _ActResult(
+            _error(
+                proposal,
+                "approval_expired",
+                "The refund approval expired before execution.",
+                "Finish explaining that the approval expired and no refund was issued.",
+            ),
+            gate=decision,
+        )
+
+    async def _execute_write(
+        self,
+        proposal: Proposal,
+        state: _RunState,
+        decision: GateDecision,
+    ) -> _ActResult:
+        if proposal.tool != "issue_refund":
+            return _ActResult(
+                _error(
+                    proposal,
+                    "not_implemented",
+                    f"`{proposal.tool}` is allowed but execution is not enabled yet.",
+                    "Finish with a summary and actions_taken.",
+                ),
+                gate=decision,
+            )
+        args = proposal.args
+        payment_id = str(args["payment_id"])
+        amount_cents = int(args["amount_cents"])
+        reason = str(args["reason"])
+        ledger_result = await self._ledger.refund(
+            request_id=state.request_id,
+            run_id=state.run_id,
+            step_no=state.step_no,
+            payment_id=payment_id,
+            amount_cents=amount_cents,
+            reason=reason,
+        )
+        if ledger_result.ok and ledger_result.receipt is not None:
+            state.writes_executed += 1
+            state.run_refunded_cents += amount_cents
+            receipt = ledger_result.receipt
+            result = ToolResult(
+                proposal_id=proposal.id,
+                tool="issue_refund",
+                ok=True,
+                data=receipt,
+                receipt=receipt,
+            )
+            return _ActResult(result, gate=decision)
+        error = ledger_result.error or ToolError(
+            code="refund_failed",
+            message="Refund could not be completed.",
+            try_next="Finish explaining that the refund failed.",
+        )
+        return _ActResult(
+            ToolResult(
+                proposal_id=proposal.id,
+                tool="issue_refund",
+                ok=False,
+                error=error,
+            ),
+            gate=decision,
+        )
 
     async def _lookup_order(
         self, proposal: Proposal, args: LookupOrderArgs, state: _RunState
