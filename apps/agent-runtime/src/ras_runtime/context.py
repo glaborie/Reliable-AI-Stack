@@ -145,13 +145,13 @@ class ContextBuilder:
             )
         else:
             fact_lines = "(none)"
-        dynamic_messages.append(Message(role="system", content=f"[confirmed_facts]\n{fact_lines}"))
+        dynamic_messages.append(Message(role="user", content=f"[confirmed_facts]\n{fact_lines}"))
         log_lines = "\n".join(action_log) if action_log else "(none)"
-        dynamic_messages.append(Message(role="system", content=f"[action_log]\n{log_lines}"))
-        dynamic_messages.append(Message(role="system", content="[recent_turns]"))
+        dynamic_messages.append(Message(role="user", content=f"[action_log]\n{log_lines}"))
+        dynamic_messages.append(Message(role="user", content="[recent_turns]"))
         recent = turns[-MAX_RECENT_TURNS:]
         if not recent:
-            dynamic_messages.append(Message(role="system", content="(none)"))
+            dynamic_messages.append(Message(role="user", content="(none)"))
         for turn in recent:
             if not turn.proposals and not turn.results:
                 dynamic_messages.append(Message(role="user", content=NUDGE_MESSAGE))
@@ -237,7 +237,10 @@ def facts_from_result(result: ToolResult) -> list[ConfirmedFact]:
         return [
             ConfirmedFact(
                 key=f"shipping.{order_id}",
-                value=f"{data.get('carrier', '')} {data.get('status', '')}",
+                value=(
+                    f"{data.get('carrier', '')} {data.get('status', '')} "
+                    f"last_update={data.get('last_update', '')}"
+                ),
                 source="external:mcp",
             )
         ]
@@ -302,6 +305,11 @@ def _result_summary(result: ToolResult | None, gate: GateDecision | None) -> str
         return (
             f"refund {receipt.get('refund_id', '')} "
             f"{receipt.get('amount_cents', '')}c {receipt.get('status', '')}"
+        )
+    if tool == "get_shipping_status":
+        return (
+            f"{data.get('carrier', '')} {data.get('status', '')} "
+            f"last_update={data.get('last_update', '')} [external:mcp]"
         )
     if tool == "finish":
         return "finished"

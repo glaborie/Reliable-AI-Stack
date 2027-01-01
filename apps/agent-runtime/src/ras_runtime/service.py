@@ -20,7 +20,7 @@ from ras_state import ApprovalSource, StateStore
 from .commerce import CommerceClient, CommerceError, OrderNotFound
 from .config import Settings
 from .events import EventSink
-from .loop import AgentLoop, RunResult
+from .loop import AgentLoop, MCPToolClient, RunResult
 from .router import Router
 from .store import Store
 
@@ -64,6 +64,7 @@ class RequestService:
         human_answer: str | None = None,
         state: StateStore | None = None,
         approval_source: ApprovalSource | None = None,
+        mcp_client: MCPToolClient | None = None,
     ) -> None:
         self._model_client = model_client
         self._commerce = commerce
@@ -79,6 +80,7 @@ class RequestService:
             sink=sink,
             state=state,
             approval_source=approval_source,
+            mcp_client=mcp_client,
         )
 
     async def handle(self, request_id: str, actor_id: str, goal: str) -> Outcome:

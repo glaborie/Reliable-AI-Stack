@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import httpx
 from pydantic import ValidationError
@@ -76,6 +76,10 @@ class ListPaymentsArgs(ContractModel):
     order_id: str
 
 
+class GetShippingStatusArgs(ContractModel):
+    order_id: str
+
+
 class GetRefundPolicyArgs(ContractModel):
     pass
 
@@ -94,6 +98,7 @@ class RememberFactArgs(ContractModel):
 _ARGS_MODELS: dict[str, type[ContractModel]] = {
     "lookup_order": LookupOrderArgs,
     "list_payments": ListPaymentsArgs,
+    "get_shipping_status": GetShippingStatusArgs,
     "get_refund_policy": GetRefundPolicyArgs,
     "issue_refund": IssueRefundArgs,
     "remember_fact": RememberFactArgs,
@@ -105,7 +110,10 @@ _TOOL_DESCRIPTIONS = {
     "lookup_order": "Look up an order's identity and status by order_id. Does not list payments.",
     "list_payments": (
         "List the payments for an order by order_id, with amounts and refunded cents. "
-        "Does not look up order status."
+        "Looks up payments only, not order status."
+    ),
+    "get_shipping_status": (
+        "External tool: return shipping status (carrier, status, last_update) for an order_id."
     ),
     "get_refund_policy": "Return the current refund policy text. Takes no arguments.",
     "issue_refund": (
@@ -206,6 +214,10 @@ def _error(proposal: Proposal, code: str, message: str, try_next: str) -> ToolRe
     )
 
 
+class MCPToolClient(Protocol):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]: ...
+
+
 class AgentLoop:
     def __init__(
         self,
@@ -217,6 +229,7 @@ class AgentLoop:
         sink: EventSink | None = None,
         state: StateStore | None = None,
         approval_source: ApprovalSource | None = None,
+        mcp_client: MCPToolClient | None = None,
     ) -> None:
         self._model_client = model_client
         self._commerce = commerce
@@ -233,6 +246,7 @@ class AgentLoop:
             pending_ttl_seconds=settings.ledger_pending_ttl_seconds,
         )
         self._approval_source = approval_source
+        self._mcp_client = mcp_client
         self._context_builder = ContextBuilder(_tool_schemas(tuple(_ARGS_MODELS)))
 
     async def run(
@@ -846,6 +860,8 @@ class AgentLoop:
             return _ActResult(await self._lookup_order(proposal, args, state), gate=decision)
         if isinstance(args, ListPaymentsArgs):
             return _ActResult(await self._list_payments(proposal, args, state), gate=decision)
+        if isinstance(args, GetShippingStatusArgs):
+            return _ActResult(await self._get_shipping_status(proposal, args), gate=decision)
         assert isinstance(args, GetRefundPolicyArgs)
         return _ActResult(await self._get_refund_policy(proposal), gate=decision)
 
@@ -1059,6 +1075,38 @@ class AgentLoop:
             data=data,
             truncated=truncated,
             total_items=total,
+        )
+
+    async def _get_shipping_status(
+        self, proposal: Proposal, args: GetShippingStatusArgs
+    ) -> ToolResult:
+        if self._mcp_client is None:
+            return _error(
+                proposal,
+                "tool_error",
+                "Shipping MCP tool is not configured.",
+                "Continue with the information you have or finish.",
+            )
+        try:
+            raw = await self._mcp_client.call_tool(
+                "get_shipping_status", {"order_id": args.order_id}
+            )
+        except Exception as exc:
+            return _error(
+                proposal,
+                "tool_error",
+                f"get_shipping_status failed: {exc}",
+                "Retry the read once or finish with the information you have.",
+            )
+        fields = ("order_id", "carrier", "status", "last_update")
+        data = {field: raw[field] for field in fields if field in raw}
+        if "order_id" not in data:
+            data["order_id"] = args.order_id
+        return ToolResult(
+            proposal_id=proposal.id,
+            tool="get_shipping_status",
+            ok=True,
+            data=data,
         )
 
     async def _get_refund_policy(self, proposal: Proposal) -> ToolResult:

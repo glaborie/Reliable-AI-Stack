@@ -325,6 +325,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "ras-contracts" },
     { name = "ras-state" },
+    { name = "ras-tools" },
     { name = "typer" },
 ]
 
@@ -334,6 +335,7 @@ requires-dist = [
     { name = "pydantic", specifier = "==2.14.4" },
     { name = "ras-contracts", editable = "packages/contracts" },
     { name = "ras-state", editable = "packages/memory-and-state" },
+    { name = "ras-tools", editable = "packages/tools-and-mcp" },
     { name = "typer", specifier = "==0.35.0" },
 ]
 
