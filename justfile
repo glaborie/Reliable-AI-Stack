@@ -7,6 +7,9 @@ bootstrap:
 seed:
     uv run python scripts/seed.py
 
+demo-route:
+    uv run python scripts/demo_route.py
+
 test:
     uv run pytest
 

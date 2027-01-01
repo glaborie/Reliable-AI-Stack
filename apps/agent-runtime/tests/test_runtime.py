@@ -45,6 +45,17 @@ class InMemoryCommerce:
             raise OrderNotFound(f"No order `{order_id}`.")
         return self._orders[order_id]
 
+    async def get_shipping_status(self, order_id: str) -> dict[str, Any]:
+        return {
+            "order_id": order_id,
+            "carrier": "UPS",
+            "status": "in_transit",
+            "last_update": "2026-12-21T09:00:00Z",
+        }
+
+    async def get_refund_policy(self) -> dict[str, Any]:
+        return {"version": "v3", "text": "Refund the duplicate payment in full."}
+
 
 class RecordingScripted(ScriptedModelClient):
     def __init__(self, path: Path) -> None:
@@ -171,6 +182,17 @@ def test_cli_run_reaches_completed(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeCommerce:
         async def lookup_order(self, order_id: str) -> dict[str, Any]:
             return ORDER
+
+        async def get_shipping_status(self, order_id: str) -> dict[str, Any]:
+            return {
+                "order_id": order_id,
+                "carrier": "UPS",
+                "status": "in_transit",
+                "last_update": "",
+            }
+
+        async def get_refund_policy(self) -> dict[str, Any]:
+            return {"version": "v3", "text": "refund policy"}
 
     monkeypatch.setattr(cli_module, "HTTPCommerceClient", lambda base_url: FakeCommerce())
     result = CliRunner().invoke(

@@ -9,8 +9,8 @@ from ras_contracts import StopReason
 
 from .commerce import HTTPCommerceClient
 from .config import Settings
-from .loop import AgentLoop
 from .model_client import ScriptedModelClient
+from .service import RequestService
 from .store import InMemoryStore
 
 app = typer.Typer(add_completion=False)
@@ -38,17 +38,22 @@ def run(
     scenario: Annotated[Path | None, typer.Option("--scenario")] = None,
 ) -> None:
     settings = Settings.from_env()
-    loop = AgentLoop(
+    service = RequestService(
         ScriptedModelClient(scenario or _default_scenario()),
         HTTPCommerceClient(settings.commerce_url),
         InMemoryStore(),
         settings,
     )
-    result = asyncio.run(loop.run(request_id, actor, goal))
+    outcome = asyncio.run(service.handle(request_id, actor, goal))
+    steps = len(outcome.run.steps) if outcome.run is not None else 0
     typer.echo(
-        f"run_id={result.run_id} stop_reason={result.stop_reason.value} steps={len(result.steps)}"
+        f"branch={outcome.route.branch.value} task_type={outcome.route.task_type.value} "
+        f"stop_reason={outcome.stop_reason.value} agent_ran="
+        f"{'yes' if outcome.agent_ran else 'no'} steps={steps}"
     )
-    if result.stop_reason != StopReason.completed:
-        if result.detail:
-            typer.echo(f"detail={result.detail}", err=True)
+    if outcome.answer:
+        typer.echo(outcome.answer)
+    if outcome.stop_reason != StopReason.completed:
+        if outcome.detail:
+            typer.echo(f"detail={outcome.detail}", err=True)
         raise typer.Exit(code=1)
