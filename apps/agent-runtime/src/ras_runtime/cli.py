@@ -8,16 +8,14 @@ from typing import Annotated, Literal
 
 import typer
 from ras_contracts import ApprovalOutcome, ApprovalRequest, StopReason
-from ras_state import (
-    InMemoryStateStore,
-    SQLiteStateStore,
-    StateStore,
-)
+from ras_state import RunRecord, SQLiteStateStore, StateStore
+from ras_tools import MCPToolClient, StdioMCPClient
 
 from .approvals import CallbackApprovalSource
 from .commerce import HTTPCommerceClient
 from .config import Settings
 from .live_clients import build_model_client
+from .router import Router
 from .service import Outcome, RequestService
 
 app = typer.Typer(add_completion=False)
@@ -40,8 +38,9 @@ def _default_scenario() -> Path:
 def _open_state(settings: Settings) -> StateStore:
     try:
         return SQLiteStateStore(settings.db_path)
-    except (OSError, sqlite3.Error):
-        return InMemoryStateStore()
+    except (OSError, sqlite3.Error) as exc:
+        typer.echo(f"cannot open state store at {settings.db_path}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 def _approval_outcome(
@@ -80,6 +79,116 @@ def _normalize_answer(answer: str | None) -> str | None:
     return normalized
 
 
+def _build_service(
+    settings: Settings,
+    state: StateStore,
+    *,
+    scenario: Path | None,
+    approver: str,
+    approval_answer: str | None,
+    human_answer: str | None,
+    mcp_client: MCPToolClient | None,
+    start_turn: int = 0,
+) -> RequestService:
+    scenario_path = scenario or _default_scenario()
+    return RequestService(
+        build_model_client(settings, scenario_path, start_turn=start_turn),
+        HTTPCommerceClient(settings.commerce_url),
+        state,
+        settings,
+        state=state,
+        approval_source=_approval_source(approver, approval_answer),
+        human_answer=human_answer,
+        mcp_client=mcp_client,
+        router_model_client=build_model_client(settings, scenario_path, start_turn=0),
+    )
+
+
+def _mcp_client(mcp_injection: bool) -> StdioMCPClient:
+    env = {"RAS_MCP_INJECTION": "1"} if mcp_injection else None
+    return StdioMCPClient(env=env)
+
+
+async def _handle_request(
+    settings: Settings,
+    state: StateStore,
+    *,
+    request_id: str,
+    actor_id: str,
+    goal: str,
+    scenario: Path | None,
+    approver: str,
+    approval_answer: str | None,
+    human_answer: str | None,
+    mcp_injection: bool,
+    start_turn: int,
+) -> Outcome:
+    mcp = _mcp_client(mcp_injection)
+    await mcp.start()
+    try:
+        service = _build_service(
+            settings,
+            state,
+            scenario=scenario,
+            approver=approver,
+            approval_answer=approval_answer,
+            human_answer=human_answer,
+            mcp_client=mcp,
+            start_turn=start_turn,
+        )
+        return await service.handle(request_id, actor_id, goal)
+    finally:
+        await mcp.shutdown()
+
+
+def _pending_runs(state: StateStore) -> list[RunRecord]:
+    records: list[RunRecord] = []
+    for status in ("running", "awaiting_approval"):
+        records.extend(state.list_runs(status))
+    return records
+
+
+async def _resume_all(
+    settings: Settings,
+    state: StateStore,
+    *,
+    scenario: Path | None,
+    approver: str,
+    approval_answer: str | None,
+    human_answer: str | None,
+    mcp_injection: bool,
+) -> int:
+    records = _pending_runs(state)
+    if not records:
+        typer.echo("no pending runs to recover")
+        return 0
+    exit_code = 0
+    mcp = _mcp_client(mcp_injection)
+    await mcp.start()
+    try:
+        for record in records:
+            start_turn = len(state.steps_for(record.run_id))
+            service = _build_service(
+                settings,
+                state,
+                scenario=scenario,
+                approver=approver,
+                approval_answer=approval_answer,
+                human_answer=human_answer,
+                mcp_client=mcp,
+                start_turn=start_turn,
+            )
+            outcome = await service.handle(record.request_id, record.actor_id, record.goal)
+            typer.echo(f"run_id={record.run_id}")
+            try:
+                _render_outcome(outcome)
+            except typer.Exit as exc:
+                exit_code = exit_code or (exc.exit_code or 1)
+    finally:
+        await mcp.shutdown()
+    return exit_code
+
+
 @app.command()
 def run(
     request_id: Annotated[str, typer.Option("--request-id")],
@@ -88,57 +197,99 @@ def run(
     scenario: Annotated[Path | None, typer.Option("--scenario")] = None,
     approver: Annotated[str, typer.Option("--approver")] = "appr_001",
     approval_answer: Annotated[str | None, typer.Option("--approval-answer")] = None,
+    human_answer: Annotated[str | None, typer.Option("--human-answer")] = None,
+    mcp_injection: Annotated[bool, typer.Option("--mcp-injection", is_flag=True)] = False,
 ) -> None:
     approval_answer = _normalize_answer(approval_answer)
     settings = Settings.from_env()
     state = _open_state(settings)
     existing = state.get_run_by_request(request_id)
     start_turn = len(state.steps_for(existing.run_id)) if existing is not None else 0
-    service = RequestService(
-        build_model_client(
+    outcome = asyncio.run(
+        _handle_request(
             settings,
-            scenario or _default_scenario(),
+            state,
+            request_id=request_id,
+            actor_id=actor,
+            goal=goal,
+            scenario=scenario,
+            approver=approver,
+            approval_answer=approval_answer,
+            human_answer=human_answer,
+            mcp_injection=mcp_injection,
             start_turn=start_turn,
-        ),
-        HTTPCommerceClient(settings.commerce_url),
-        state,
-        settings,
-        state=state,
-        approval_source=_approval_source(approver, approval_answer),
+        )
     )
-    outcome = asyncio.run(service.handle(request_id, actor, goal))
     _render_outcome(outcome)
 
 
 @app.command()
 def resume(
-    run_id: Annotated[str, typer.Argument()],
+    run_id: Annotated[str | None, typer.Argument()] = None,
     scenario: Annotated[Path | None, typer.Option("--scenario")] = None,
     approver: Annotated[str, typer.Option("--approver")] = "appr_001",
     approval_answer: Annotated[str | None, typer.Option("--approval-answer")] = None,
+    human_answer: Annotated[str | None, typer.Option("--human-answer")] = None,
+    mcp_injection: Annotated[bool, typer.Option("--mcp-injection", is_flag=True)] = False,
+    all_runs: Annotated[bool, typer.Option("--all", is_flag=True)] = False,
 ) -> None:
     approval_answer = _normalize_answer(approval_answer)
     settings = Settings.from_env()
     state = _open_state(settings)
+    if all_runs:
+        exit_code = asyncio.run(
+            _resume_all(
+                settings,
+                state,
+                scenario=scenario,
+                approver=approver,
+                approval_answer=approval_answer,
+                human_answer=human_answer,
+                mcp_injection=mcp_injection,
+            )
+        )
+        if exit_code:
+            raise typer.Exit(code=exit_code)
+        return
+    if run_id is None:
+        raise typer.BadParameter("run_id is required unless --all is set")
     record = state.get_run(run_id)
     if record is None:
         typer.echo(f"run {run_id} not found", err=True)
         raise typer.Exit(code=1)
     start_turn = len(state.steps_for(run_id))
-    service = RequestService(
-        build_model_client(
+    outcome = asyncio.run(
+        _handle_request(
             settings,
-            scenario or _default_scenario(),
+            state,
+            request_id=record.request_id,
+            actor_id=record.actor_id,
+            goal=record.goal,
+            scenario=scenario,
+            approver=approver,
+            approval_answer=approval_answer,
+            human_answer=human_answer,
+            mcp_injection=mcp_injection,
             start_turn=start_turn,
-        ),
-        HTTPCommerceClient(settings.commerce_url),
-        state,
-        settings,
-        state=state,
-        approval_source=_approval_source(approver, approval_answer),
+        )
     )
-    outcome = asyncio.run(service.handle(record.request_id, record.actor_id, record.goal))
     _render_outcome(outcome)
+
+
+@app.command()
+def route(
+    goal: Annotated[str, typer.Option("--goal")],
+    scenario: Annotated[Path | None, typer.Option("--scenario")] = None,
+) -> None:
+    settings = Settings.from_env()
+    model = build_model_client(settings, scenario or _default_scenario())
+    routed = asyncio.run(Router(model, settings).route(goal))
+    route_result = routed.route
+    typer.echo(
+        f"branch={route_result.branch.value} task_type={route_result.task_type.value} "
+        f"method={route_result.method} rule_id={route_result.rule_id} "
+        f"confidence={route_result.confidence}"
+    )
 
 
 @app.command()

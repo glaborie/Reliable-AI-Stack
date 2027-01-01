@@ -232,7 +232,9 @@ async def test_limit_steps_stops_the_run() -> None:
     assert len(result.steps) == 1
 
 
-def test_cli_run_reaches_completed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_run_reaches_completed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     class FakeCommerce:
         async def lookup_order(self, order_id: str) -> dict[str, Any]:
             return ORDER
@@ -270,6 +272,8 @@ def test_cli_run_reaches_completed(monkeypatch: pytest.MonkeyPatch) -> None:
             }
 
     monkeypatch.setattr(cli_module, "HTTPCommerceClient", lambda base_url: FakeCommerce())
+    monkeypatch.setenv("RAS_DB_PATH", str(tmp_path / "reliable.db"))
+    monkeypatch.setenv("RAS_TRACE_DIR", str(tmp_path / "traces"))
     result = CliRunner().invoke(
         cli_module.app,
         [

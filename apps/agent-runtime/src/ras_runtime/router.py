@@ -30,6 +30,12 @@ class Rule:
     task_type: TaskType
 
 
+@dataclass(frozen=True)
+class Routed:
+    route: Route
+    latency_ms: float
+
+
 RULES: tuple[Rule, ...] = (
     Rule(
         "legal_or_abuse",
@@ -98,13 +104,8 @@ class Router:
         self._model_client = model_client
         self._settings = settings
         self._sink = sink
-        self._last_latency_ms = 0.0
 
-    @property
-    def last_latency_ms(self) -> float:
-        return self._last_latency_ms
-
-    async def route(self, goal: str) -> Route:
+    async def route(self, goal: str) -> Routed:
         started = time.perf_counter()
         matched = match_rule(goal)
         if matched is not None:
@@ -118,7 +119,6 @@ class Router:
         else:
             route = await self._classify(goal)
         latency_ms = round((time.perf_counter() - started) * 1000, 2)
-        self._last_latency_ms = latency_ms
         if self._sink is not None:
             self._sink.emit(
                 {
@@ -131,7 +131,7 @@ class Router:
                     "latency_ms": latency_ms,
                 }
             )
-        return route
+        return Routed(route=route, latency_ms=latency_ms)
 
     async def _classify(self, goal: str) -> Route:
         request = ModelRequest(

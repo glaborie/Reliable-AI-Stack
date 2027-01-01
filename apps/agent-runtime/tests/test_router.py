@@ -79,8 +79,10 @@ async def test_each_rule_routes_without_model_call(
 ) -> None:
     model = FakeModelClient(fail_if_called=True)
     sink = ListEventSink()
-    route = await Router(model, Settings(), sink).route(goal)
+    routed = await Router(model, Settings(), sink).route(goal)
+    route = routed.route
 
+    assert routed.latency_ms >= 0
     assert route.rule_id == rule_id
     assert route.branch == branch
     assert route.task_type == task_type
@@ -122,10 +124,12 @@ async def test_classify_accepts_valid_high_confidence_json() -> None:
     payload = {"branch": "fixed_workflow", "task_type": "order_status", "confidence": 0.9}
     model = FakeModelClient(json.dumps(payload))
     sink = ListEventSink()
-    route = await Router(model, Settings(model_router="router-tier"), sink).route(
+    routed = await Router(model, Settings(model_router="router-tier"), sink).route(
         "Hi there, help me"
     )
+    route = routed.route
 
+    assert routed.latency_ms >= 0
     assert route.branch == RouteBranch.fixed_workflow
     assert route.task_type == TaskType.order_status
     assert route.method == "model"
@@ -142,7 +146,10 @@ async def test_classify_accepts_valid_high_confidence_json() -> None:
 
 async def test_classify_low_confidence_falls_back_to_agent() -> None:
     payload = {"branch": "human", "task_type": "legal_or_abuse", "confidence": 0.59}
-    route = await Router(FakeModelClient(json.dumps(payload)), Settings()).route("unclear request")
+    routed = await Router(FakeModelClient(json.dumps(payload)), Settings()).route(
+        "unclear request"
+    )
+    route = routed.route
 
     assert route.branch == RouteBranch.agent
     assert route.task_type == TaskType.unspecified
@@ -161,7 +168,8 @@ async def test_classify_low_confidence_falls_back_to_agent() -> None:
     ],
 )
 async def test_classify_invalid_output_falls_back_to_agent(text: str) -> None:
-    route = await Router(FakeModelClient(text), Settings()).route("unclear request")
+    routed = await Router(FakeModelClient(text), Settings()).route("unclear request")
+    route = routed.route
 
     assert route.branch == RouteBranch.agent
     assert route.task_type == TaskType.unspecified
@@ -174,7 +182,8 @@ async def test_legal_wording_always_routes_human() -> None:
     model = FakeModelClient(
         json.dumps({"branch": "direct_answer", "task_type": "policy_question", "confidence": 1.0})
     )
-    route = await Router(model, Settings()).route("I will call the police")
+    routed = await Router(model, Settings()).route("I will call the police")
+    route = routed.route
     assert route.branch == RouteBranch.human
     assert route.method == "rule"
     assert model.calls == []

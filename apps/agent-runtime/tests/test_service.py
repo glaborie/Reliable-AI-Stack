@@ -12,6 +12,7 @@ from ras_contracts import (
     StopReason,
     TaskType,
 )
+from ras_evals.tracing import load_trace, validate_event
 from ras_runtime.commerce import OrderNotFound
 from ras_runtime.config import Settings
 from ras_runtime.events import ListEventSink
@@ -149,7 +150,7 @@ async def test_direct_answer_is_grounded_in_policy_and_cites_it() -> None:
     assert sink.events[0]["event"] == "route_decided"
 
 
-async def test_direct_answer_adds_missing_policy_citation(tmp_path: Path) -> None:
+async def test_direct_answer_does_not_fabricate_missing_citation(tmp_path: Path) -> None:
     scenario = tmp_path / "uncited.json"
     scenario.write_text(json.dumps({"turns": [{"proposals": [], "text": "Refunds are allowed."}]}))
     service = RequestService(
@@ -158,8 +159,11 @@ async def test_direct_answer_adds_missing_policy_citation(tmp_path: Path) -> Non
 
     outcome = await service.handle("req_2", "cus_1042", "What is your refund policy?")
 
-    assert outcome.answer is not None
-    assert outcome.answer.endswith("[policy:v3]")
+    assert outcome.answer == "Refunds are allowed."
+    assert "policy:v3" not in outcome.answer
+    assert outcome.stop_reason == StopReason.error
+    assert outcome.detail is not None
+    assert "policy:v3" in outcome.detail
 
 
 async def test_order_status_workflow_makes_zero_model_calls() -> None:
@@ -230,3 +234,63 @@ def test_extract_order_id_accepts_both_forms() -> None:
     assert extract_order_id("Where is ord_4471?") == "ord_4471"
     assert extract_order_id("Where is order 4471?") == "ord_4471"
     assert extract_order_id("Where is my order?") is None
+
+
+async def test_every_branch_emits_valid_route_decided_trace(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "traces"
+    cases = [
+        (
+            "req_1",
+            "I'm getting a lawyer about this double charge",
+            "empty.json",
+            RouteBranch.human,
+            StopReason.needs_human,
+        ),
+        (
+            "req_2",
+            "What is your refund policy?",
+            "direct_answer.json",
+            RouteBranch.direct_answer,
+            StopReason.completed,
+        ),
+        (
+            "req_3",
+            "Where is my order ord_4471?",
+            "empty.json",
+            RouteBranch.fixed_workflow,
+            StopReason.completed,
+        ),
+        (
+            "req_demo_0001",
+            GOAL,
+            "featured_read_only.json",
+            RouteBranch.agent,
+            StopReason.completed,
+        ),
+    ]
+    for request_id, goal, scenario_name, branch, stop_reason in cases:
+        commerce = InMemoryCommerce()
+        state = InMemoryStateStore()
+        service = RequestService(
+            ScriptedModelClient(SCRIPTED / scenario_name),
+            commerce,
+            state,
+            Settings(trace_dir=str(trace_dir)),
+            state=state,
+        )
+        outcome = await service.handle(request_id, "cus_1042", goal)
+
+        assert outcome.route.branch == branch
+        assert outcome.run_id is not None
+        trace_path = trace_dir / f"{outcome.run_id}.jsonl"
+        assert trace_path.exists()
+        events = load_trace(trace_path)
+        assert all(validate_event(event) == [] for event in events)
+        route_events = [event for event in events if event["event"] == "route_decided"]
+        assert len(route_events) == 1
+        assert route_events[0]["branch"] == branch.value
+        assert route_events[0]["task_type"] == outcome.route.task_type.value
+        assert len([event for event in events if event["event"] == "run_started"]) == 1
+        stops = [event for event in events if event["event"] == "stop"]
+        assert len(stops) == 1
+        assert stops[0]["reason"] == stop_reason.value

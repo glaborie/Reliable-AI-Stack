@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -10,19 +11,23 @@ from ras_contracts import (
     Message,
     ModelClient,
     ModelRequest,
+    Proposal,
     Route,
     RouteBranch,
     StopReason,
     TaskType,
 )
-from ras_state import ApprovalSource, StateStore
+from ras_state import ApprovalSource, LedgerExecutor, RunRecord, StateStore
+from ras_tools import TOOL_SPECS, ToolExecutor, WriteContext
 
 from .commerce import CommerceClient, CommerceError, OrderNotFound
 from .config import Settings
 from .events import EventSink
+from .gate import scoped_credentials_for
 from .loop import AgentLoop, MCPToolClient, RunResult
 from .router import Router
 from .store import Store
+from .tracing import RunTracer
 
 _ORD_ID = re.compile(r"\bord_\d+\b", re.IGNORECASE)
 _ORDER_NUMBER = re.compile(r"\border\s*#?\s*(\d+)\b", re.IGNORECASE)
@@ -47,10 +52,17 @@ class Outcome:
     run: RunResult | None = None
     detail: str | None = None
     awaiting_approval: ApprovalRequest | None = None
+    trace_run_id: str | None = None
 
     @property
     def agent_ran(self) -> bool:
         return self.run is not None
+
+    @property
+    def run_id(self) -> str | None:
+        if self.run is not None:
+            return self.run.run_id
+        return self.trace_run_id
 
 
 class RequestService:
@@ -65,12 +77,23 @@ class RequestService:
         state: StateStore | None = None,
         approval_source: ApprovalSource | None = None,
         mcp_client: MCPToolClient | None = None,
+        router_model_client: ModelClient | None = None,
     ) -> None:
         self._model_client = model_client
         self._commerce = commerce
         self._settings = settings
+        self._sink = sink
         self._state = state if state is not None else store
-        self._router = Router(model_client, settings, sink)
+        self._router = Router(
+            router_model_client if router_model_client is not None else model_client,
+            settings,
+        )
+        self._ledger = LedgerExecutor(
+            self._state,
+            commerce,
+            pending_ttl_seconds=settings.ledger_pending_ttl_seconds,
+        )
+        self._executor = ToolExecutor(commerce, self._state, self._ledger, mcp_client)
         self._loop = AgentLoop(
             model_client,
             commerce,
@@ -84,7 +107,21 @@ class RequestService:
         )
 
     async def handle(self, request_id: str, actor_id: str, goal: str) -> Outcome:
-        route = await self._router.route(goal)
+        routed = await self._router.route(goal)
+        route = routed.route
+        latency_ms = routed.latency_ms
+        if self._sink is not None:
+            self._sink.emit(
+                {
+                    "event": "route_decided",
+                    "branch": route.branch.value,
+                    "task_type": route.task_type.value,
+                    "method": route.method,
+                    "rule_id": route.rule_id,
+                    "confidence": route.confidence,
+                    "latency_ms": latency_ms,
+                }
+            )
         if route.branch == RouteBranch.human:
             now = datetime.now(UTC)
             self._state.add_memory(
@@ -97,18 +134,45 @@ class RequestService:
                 provenance=f"runtime:human:{request_id}",
                 created_at=now,
             )
+            stop = StopReason.needs_human
+            answer = "Handed off to a human agent."
+            trace_run_id = self._trace_non_agent(
+                request_id, actor_id, goal, route, latency_ms, stop
+            )
             return Outcome(
                 request_id,
                 route,
-                StopReason.needs_human,
-                answer="Handed off to a human agent.",
+                stop,
+                answer=answer,
+                trace_run_id=trace_run_id,
             )
         if route.branch == RouteBranch.direct_answer:
-            answer = await self._direct_answer(goal)
-            return Outcome(request_id, route, StopReason.completed, answer=answer)
+            answer, detail = await self._direct_answer(request_id, actor_id, goal)
+            stop = StopReason.error if detail is not None else StopReason.completed
+            trace_run_id = self._trace_non_agent(
+                request_id, actor_id, goal, route, latency_ms, stop, detail
+            )
+            return Outcome(
+                request_id,
+                route,
+                stop,
+                answer=answer,
+                detail=detail,
+                trace_run_id=trace_run_id,
+            )
         if route.branch == RouteBranch.fixed_workflow:
             answer = await self._fixed_workflow(route.task_type, goal)
-            return Outcome(request_id, route, StopReason.completed, answer=answer)
+            stop = StopReason.completed
+            trace_run_id = self._trace_non_agent(
+                request_id, actor_id, goal, route, latency_ms, stop
+            )
+            return Outcome(
+                request_id,
+                route,
+                stop,
+                answer=answer,
+                trace_run_id=trace_run_id,
+            )
         run = await self._loop.run(
             request_id,
             actor_id,
@@ -116,7 +180,7 @@ class RequestService:
             branch=route.branch,
             task_type=route.task_type,
             route=route,
-            route_latency_ms=self._router.last_latency_ms,
+            route_latency_ms=latency_ms,
         )
         return Outcome(
             request_id,
@@ -127,9 +191,89 @@ class RequestService:
             awaiting_approval=run.awaiting_approval,
         )
 
-    async def _direct_answer(self, goal: str) -> str:
-        policy = await self._commerce.get_refund_policy()
-        version = str(policy.get("version", "v3"))
+    async def recover_pending(self) -> list[Outcome]:
+        records: list[RunRecord] = []
+        for status in ("running", "awaiting_approval"):
+            records.extend(self._state.list_runs(status))
+        outcomes: list[Outcome] = []
+        seen: set[str] = set()
+        for record in records:
+            if record.run_id in seen:
+                continue
+            seen.add(record.run_id)
+            outcomes.append(await self.handle(record.request_id, record.actor_id, record.goal))
+        return outcomes
+
+    def _trace_non_agent(
+        self,
+        request_id: str,
+        actor_id: str,
+        goal: str,
+        route: Route,
+        latency_ms: float,
+        stop_reason: StopReason,
+        detail: str | None = None,
+    ) -> str:
+        run_id = f"run_{uuid.uuid4().hex[:12]}"
+        now = datetime.now(UTC)
+        record = RunRecord(
+            run_id=run_id,
+            request_id=request_id,
+            actor_id=actor_id,
+            goal=goal,
+            route_json={**route.model_dump(mode="json"), "latency_ms": latency_ms},
+            status="completed" if stop_reason == StopReason.completed else "stopped",
+            stop_reason=stop_reason.value,
+            started_at=now,
+            ended_at=now,
+        )
+        tracer = RunTracer(self._settings.trace_dir)
+        tracer.open(run_id)
+        try:
+            tracer.emit_run_started(
+                record,
+                mode=self._settings.mode,
+                scoped_credentials=scoped_credentials_for(route.branch, route.task_type),
+            )
+            tracer.emit(
+                "stop",
+                reason=stop_reason.value,
+                detail=detail,
+                steps=0,
+                tokens_in=0,
+                tokens_out=0,
+                cache_read_tokens=0,
+                cost_usd=0.0,
+            )
+        finally:
+            tracer.close()
+        return run_id
+
+    async def _direct_answer(
+        self, request_id: str, actor_id: str, goal: str
+    ) -> tuple[str, str | None]:
+        proposal = Proposal(id="direct_answer_policy", tool="get_refund_policy", args={})
+        spec = TOOL_SPECS["get_refund_policy"]
+        args = spec.args_model.model_validate({})
+        execution = await self._executor.execute(
+            proposal,
+            args,
+            WriteContext(
+                request_id=request_id,
+                run_id="direct_answer",
+                actor_id=actor_id,
+                step_no=0,
+            ),
+        )
+        result = execution.result
+        if not result.ok or not isinstance(result.data, dict):
+            message = result.error.message if result.error is not None else "unknown error"
+            return (
+                "I couldn't read the refund policy right now. Please try again shortly.",
+                f"get_refund_policy failed: {message}",
+            )
+        policy = result.data
+        version = str(policy.get("policy_version") or "v3")
         text = str(policy.get("text", ""))
         request = ModelRequest(
             model=self._settings.model_router or "scripted",
@@ -150,11 +294,11 @@ class RequestService:
             allow_tools=[],
         )
         response = await self._model_client.complete(request)
-        answer = (response.batch.text or "").strip() or text
+        answer = (response.batch.text or "").strip()
         citation = f"policy:{version}"
         if citation not in answer:
-            answer = f"{answer} [{citation}]"
-        return answer
+            return answer, f"direct_answer answer omitted required citation {citation}"
+        return answer, None
 
     async def _fixed_workflow(self, task_type: TaskType, goal: str) -> str:
         order_id = extract_order_id(goal)
