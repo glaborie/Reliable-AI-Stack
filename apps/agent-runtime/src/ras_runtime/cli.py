@@ -1,19 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
 from ras_contracts import ApprovalRequest, StopReason
-from ras_state import ApprovalAnswer, InMemoryStateStore
+from ras_state import (
+    ApprovalAnswer,
+    InMemoryStateStore,
+    SQLiteStateStore,
+    StateStore,
+)
 
 from .approvals import CallbackApprovalSource
 from .commerce import HTTPCommerceClient
 from .config import Settings
 from .model_client import ScriptedModelClient
-from .service import RequestService
-from .store import InMemoryStore
+from .service import Outcome, RequestService
 
 app = typer.Typer(add_completion=False)
 
@@ -32,6 +37,13 @@ def _default_scenario() -> Path:
     return relative
 
 
+def _open_state(settings: Settings) -> StateStore:
+    try:
+        return SQLiteStateStore(settings.db_path)
+    except (OSError, sqlite3.Error):
+        return InMemoryStateStore()
+
+
 def _approval_source(approver: str, answer: str | None) -> CallbackApprovalSource:
     def callback(request: ApprovalRequest) -> ApprovalAnswer | None:
         typer.echo(f"Approval required: {request.display}")
@@ -48,6 +60,15 @@ def _approval_source(approver: str, answer: str | None) -> CallbackApprovalSourc
     return CallbackApprovalSource(callback)
 
 
+def _normalize_answer(answer: str | None) -> str | None:
+    if answer is None:
+        return None
+    normalized = answer.lower()
+    if normalized not in ("yes", "no"):
+        raise typer.BadParameter("--approval-answer must be yes or no")
+    return normalized
+
+
 @app.command()
 def run(
     request_id: Annotated[str, typer.Option("--request-id")],
@@ -57,20 +78,51 @@ def run(
     approver: Annotated[str, typer.Option("--approver")] = "appr_001",
     approval_answer: Annotated[str | None, typer.Option("--approval-answer")] = None,
 ) -> None:
-    if approval_answer is not None:
-        approval_answer = approval_answer.lower()
-        if approval_answer not in ("yes", "no"):
-            raise typer.BadParameter("--approval-answer must be yes or no")
+    approval_answer = _normalize_answer(approval_answer)
     settings = Settings.from_env()
+    state = _open_state(settings)
+    existing = state.get_run_by_request(request_id)
+    start_turn = len(state.steps_for(existing.run_id)) if existing is not None else 0
     service = RequestService(
-        ScriptedModelClient(scenario or _default_scenario()),
+        ScriptedModelClient(scenario or _default_scenario(), start_turn=start_turn),
         HTTPCommerceClient(settings.commerce_url),
-        InMemoryStore(),
+        state,
         settings,
-        state=InMemoryStateStore(),
+        state=state,
         approval_source=_approval_source(approver, approval_answer),
     )
     outcome = asyncio.run(service.handle(request_id, actor, goal))
+    _render_outcome(outcome)
+
+
+@app.command()
+def resume(
+    run_id: Annotated[str, typer.Argument()],
+    scenario: Annotated[Path | None, typer.Option("--scenario")] = None,
+    approver: Annotated[str, typer.Option("--approver")] = "appr_001",
+    approval_answer: Annotated[str | None, typer.Option("--approval-answer")] = None,
+) -> None:
+    approval_answer = _normalize_answer(approval_answer)
+    settings = Settings.from_env()
+    state = _open_state(settings)
+    record = state.get_run(run_id)
+    if record is None:
+        typer.echo(f"run {run_id} not found", err=True)
+        raise typer.Exit(code=1)
+    start_turn = len(state.steps_for(run_id))
+    service = RequestService(
+        ScriptedModelClient(scenario or _default_scenario(), start_turn=start_turn),
+        HTTPCommerceClient(settings.commerce_url),
+        state,
+        settings,
+        state=state,
+        approval_source=_approval_source(approver, approval_answer),
+    )
+    outcome = asyncio.run(service.handle(record.request_id, record.actor_id, record.goal))
+    _render_outcome(outcome)
+
+
+def _render_outcome(outcome: Outcome) -> None:
     steps = len(outcome.run.steps) if outcome.run is not None else 0
     stop_label = (
         outcome.stop_reason.value if outcome.stop_reason is not None else "awaiting_approval"

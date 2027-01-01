@@ -256,3 +256,115 @@ async def test_timeout_after_apply_fault_fires_once_and_replays(tmp_path: Path) 
     assert replayed.json()["status"] == "succeeded"
     assert len(final_refunds) == 1
     assert refunded == 4000
+
+
+async def test_fault_timeout_before_apply_does_not_apply(tmp_path: Path) -> None:
+    db = tmp_path / "commerce.db"
+    app = create_app(db_path=db)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        await client.post(
+            "/_faults",
+            json={
+                "endpoint": "POST /payments/*/refunds",
+                "mode": "timeout-before-apply",
+                "count": 1,
+            },
+        )
+        headers = {"Idempotency-Key": "key_before"}
+        body = {"amount_cents": 4000}
+        first = await client.post(
+            "/payments/pay_4471_b/refunds", json=body, headers=headers
+        )
+        with sqlite3.connect(db) as connection:
+            after_first = connection.execute("SELECT COUNT(*) FROM refunds").fetchone()[0]
+            refunded_after_first = connection.execute(
+                "SELECT refunded_cents FROM payments WHERE payment_id = 'pay_4471_b'"
+            ).fetchone()[0]
+        second = await client.post(
+            "/payments/pay_4471_b/refunds", json=body, headers=headers
+        )
+        with sqlite3.connect(db) as connection:
+            after_second = connection.execute("SELECT COUNT(*) FROM refunds").fetchone()[0]
+
+    assert first.status_code == 504
+    assert after_first == 0
+    assert refunded_after_first == 0
+    assert second.status_code == 200
+    assert after_second == 1
+
+
+async def test_fault_error_500_once_then_retry_succeeds(tmp_path: Path) -> None:
+    db = tmp_path / "commerce.db"
+    app = create_app(db_path=db)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        await client.post(
+            "/_faults",
+            json={
+                "endpoint": "POST /payments/*/refunds",
+                "mode": "error-500-once",
+                "count": 1,
+            },
+        )
+        headers = {"Idempotency-Key": "key_500"}
+        first = await client.post(
+            "/payments/pay_4471_b/refunds",
+            json={"amount_cents": 4000},
+            headers=headers,
+        )
+        second = await client.post(
+            "/payments/pay_4471_b/refunds",
+            json={"amount_cents": 4000},
+            headers=headers,
+        )
+    assert first.status_code == 500
+    assert second.status_code == 200
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM refunds").fetchone()[0] == 1
+
+
+async def test_fault_slow_delay_adds_latency(tmp_path: Path) -> None:
+    import time
+
+    app = create_app(db_path=tmp_path / "commerce.db")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        await client.post(
+            "/_faults",
+            json={"endpoint": "GET /orders/*", "mode": "slow:60", "count": 1},
+        )
+        started = time.perf_counter()
+        response = await client.get("/orders/ord_4471")
+        elapsed = time.perf_counter() - started
+    assert response.status_code == 200
+    assert elapsed >= 0.05
+
+
+async def test_fault_middleware_works_on_any_endpoint_and_reseed_resets(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "commerce.db"
+    app = create_app(db_path=db)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        await client.post(
+            "/_faults",
+            json={"endpoint": "GET /orders/*", "mode": "error-500-once", "count": 5},
+        )
+        first = await client.get("/orders/ord_4471")
+        reseed = await client.post("/_reseed")
+        second = await client.get("/orders/ord_4471")
+        refund = await client.post(
+            "/payments/pay_4471_b/refunds",
+            json={"amount_cents": 4000},
+            headers={"Idempotency-Key": "key_after_reseed"},
+        )
+    assert first.status_code == 500
+    assert reseed.status_code == 200
+    assert second.status_code == 200
+    assert refund.status_code == 200

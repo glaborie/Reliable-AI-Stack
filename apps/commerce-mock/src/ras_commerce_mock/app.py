@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 _SCHEMA = """
@@ -171,6 +172,26 @@ def create_app(db_path: str | Path | None = None, seed_path: str | Path | None =
             return str(fault["mode"])
         return None
 
+    @api.middleware("http")
+    async def fault_middleware(request: Request, call_next: Any) -> Any:
+        if request.url.path.startswith("/_"):
+            return await call_next(request)
+        mode = consume_fault(request.method, request.url.path)
+        if mode == "timeout-before-apply":
+            return JSONResponse(
+                status_code=504, content={"detail": "Request timed out before apply."}
+            )
+        if mode == "error-500-once":
+            return JSONResponse(status_code=500, content={"detail": "Injected server error."})
+        if mode is not None and mode.startswith("slow:"):
+            await asyncio.sleep(int(mode.split(":", 1)[1]) / 1000)
+        response = await call_next(request)
+        if mode == "timeout-after-apply":
+            return JSONResponse(
+                status_code=504, content={"detail": "Request timed out after apply."}
+            )
+        return response
+
     @api.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
@@ -179,6 +200,12 @@ def create_app(db_path: str | Path | None = None, seed_path: str | Path | None =
     def add_fault(fault: FaultBody) -> dict[str, Any]:
         faults.append(fault.model_dump())
         return {"faults": list(faults)}
+
+    @api.post("/_reseed")
+    def reseed() -> dict[str, str]:
+        faults.clear()
+        seed_database(resolved_db, seed_path)
+        return {"status": "reseeded"}
 
     @api.get("/policy")
     def get_policy() -> dict[str, Any]:
@@ -240,13 +267,6 @@ def create_app(db_path: str | Path | None = None, seed_path: str | Path | None =
     ) -> dict[str, Any]:
         if not idempotency_key:
             raise HTTPException(status_code=400, detail="Idempotency-Key header is required.")
-        mode = consume_fault("POST", f"/payments/{payment_id}/refunds")
-        if mode == "timeout-before-apply":
-            raise HTTPException(status_code=504, detail="Refund request timed out before apply.")
-        if mode == "error-500-once":
-            raise HTTPException(status_code=500, detail="Injected server error.")
-        if mode is not None and mode.startswith("slow:"):
-            await asyncio.sleep(int(mode.split(":", 1)[1]) / 1000)
 
         with closing(_connect(resolved_db)) as connection, connection:
             payment = connection.execute(
@@ -311,8 +331,6 @@ def create_app(db_path: str | Path | None = None, seed_path: str | Path | None =
                     "status": "succeeded",
                     "executed_at": executed_at,
                 }
-        if mode == "timeout-after-apply":
-            raise HTTPException(status_code=504, detail="Refund applied but response timed out.")
         return receipt
 
     return api
