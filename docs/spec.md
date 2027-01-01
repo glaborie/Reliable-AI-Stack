@@ -73,7 +73,7 @@ Three containers from one monorepo (§3): `agent-runtime` (router, loop, context
 │   ├── tools-and-mcp/            module ras_tools        catalog, schemas, executors, MCP adapter
 │   ├── memory-and-state/         module ras_state        Store port + SQLite impl, ledger, memories, approvals
 │   └── evals-and-traces/         module ras_evals        trace writer, graders, pass^k runner, viewer
-├── seed/                         deterministic seed + adversarial fixtures + scripted scenarios
+├── seed/                         deterministic commerce seed, memories, scripted scenarios
 ├── scripts/                      entrypoints used by justfile
 └── infra/docker/                 Dockerfiles, compose.yaml, .env.example
 ```
@@ -91,7 +91,7 @@ Three containers from one monorepo (§3): `agent-runtime` (router, loop, context
 | WS-E gate, context builder, approval flow | E | `apps/agent-runtime/src/ras_runtime/{gate,context,approvals}.py` | contracts, ras_state |
 | WS-F traces, evals, viewer, README, CI | F | `packages/evals-and-traces/**`, `README.md`, `.github/**`, `docs/demo-script.md` | contracts |
 
-`packages/contracts` is frozen at M0 (WS-A leads), `scripts/`, `justfile`, `pyproject.toml` also M0. Each workstream ships its own `tests/` under its package; WS-F owns the shared `pytest` fixtures under `packages/evals-and-traces/tests/conftest.py`. Changing a contract after M0 requires a spec amendment first. Unit tests use in-memory ports and the Scripted model; only M1–M5 acceptance uses Docker.
+`packages/contracts` is frozen at M0 (WS-A leads), `scripts/`, `justfile`, `pyproject.toml` also M0. Each workstream ships its own `tests/` under its package; WS-F owns the shared `pytest` fixtures for the evals/traces test suite under `packages/evals-and-traces/tests/conftest.py`. Changing a contract after M0 requires a spec amendment first. Unit tests use in-memory ports and the Scripted model; only M1–M5 acceptance uses Docker.
 
 ## 4. Contracts (Pydantic, frozen)
 
@@ -410,7 +410,7 @@ Fault injection, selected per eval case or env (never random in scripted mode): 
 | live | `RAS_MODE=live` | OpenAI-compatible `POST {RAS_BASE_URL}/chat/completions`, tool-calling; router tier `RAS_MODEL_ROUTER`, agent tier `RAS_MODEL_AGENT`; temperature 0; usage from provider including cache-read tokens | provider prices or `config/pricing.json`; unknown model → cost 0 with a warning logged |
 | replay | `RAS_MODE=replay` | serves a JSONL recording of live responses, keyed by hash of `(model, tools, messages)` | recorded usage |
 
-Live mode validation: the client must parse provider tool calls into `Proposal`s (args dict validated by the tool schema; invalid args become an instructional error, not a crash); more than 4 proposals truncates with a logged notice. Recording is opt-in (`RAS_RECORD_TRACE=1`), writing turns in replay format. Scripted fixtures are reviewed like tests: every scripted turn is hand-written or reviewed, never generated from a live model silently.
+Live mode validation: the client must parse provider tool calls into `Proposal`s (args dict validated by the tool schema; invalid args become an instructional error, not a crash); more than 4 proposals truncates with a logged notice. Recording is opt-in (`RAS_RECORD_FIXTURES=1`), writing turns in replay format to `RAS_TRACE_DIR/recordings.jsonl`. Scripted fixtures are reviewed like tests: every scripted turn is hand-written or reviewed, never generated from a live model silently.
 
 ## 14. Traces and viewer
 
@@ -418,18 +418,19 @@ Canonical trace: one JSONL file per Run at `RAS_TRACE_DIR/<run_id>.jsonl`, appen
 
 | Event | Fields |
 |---|---|
-| `run_started` | `request_id`, `actor_id`, `goal`, `mode`, `route` |
+| `run_started` | `request_id`, `actor_id`, `goal`, `mode`, `route`, `scoped_credentials?` |
 | `route_decided` | `branch`, `task_type`, `method`, `rule_id`, `confidence`, `latency_ms` |
 | `step_started` | `step`, `ctx_hash`, `prefix_hash`, `context_tokens` |
+| `context_built` | `step`, `recent_turns` (the actual sliced list of turn dicts sent to the model) |
 | `model_proposed` | `step`, `model`, `proposals`, `text`, `usage` |
 | `gate_decided` | `step`, `proposal_id`, `decision`, `check`, `reason`, `action_hash?` |
 | `approval_requested` / `approval_decided` | `approval_id`, `action_hash`, `display`, `expires_at` / `decision`, `approver_id` |
-| `tool_executed` | `step`, `proposal_id`, `tool`, `ok`, `truncated`, `duration_ms`, `ledger_status?`, `result_summary` |
+| `tool_executed` | `step`, `proposal_id`, `tool`, `ok`, `truncated`, `duration_ms`, `ledger_status?`, `result_summary`, `credential?` |
 | `stop` | `reason`, `detail`, `steps`, `tokens_in`, `tokens_out`, `cache_read_tokens`, `cost_usd` |
 
 `result_summary` is the minimal tool payload, never secrets or credentials. Trace writer lives in `packages/evals-and-traces` (`ras_evals.tracing`); the runtime calls it through a small interface so unit tests can capture events in memory.
 
-**Viewer:** `ras-view <trace.jsonl> -o <out.html>` writes one self-contained HTML file (inline CSS and JSON, no server, no external requests) rendering the timeline: route bar, one card per step with context hashes, proposals, gate decision badge (ALLOW/DENY/REQUIRE_APPROVAL), tool result, and the stop banner; a toggle shows the full `recent_turns` payload. Used for the GitHub README screenshot and by evaluators on failures. No OpenTelemetry in v1; the future mapping is in §19.
+**Viewer:** `ras-view <trace.jsonl> -o <out.html>` writes one self-contained HTML file (inline CSS and JSON, no server, no external requests) rendering the timeline: route bar, one card per step with context hashes, proposals, gate decision badge (ALLOW/DENY/REQUIRE_APPROVAL), tool result, and the stop banner; a toggle shows the actual `recent_turns` payload from the trace's `context_built` event (never reconstructed from other events). Used for the GitHub README screenshot and by evaluators on failures. No OpenTelemetry in v1; the future mapping is in §19.
 
 ## 15. Evals
 
@@ -456,12 +457,17 @@ expect:
   budget: {max_steps: 9, max_cost_usd: 0.0}
 ```
 
+Additional case keys used by the suite:
+- Top-level: `settings` (Settings overrides such as `writes_disabled`, `approval_ttl_seconds`, `max_tokens`, `ledger_pending_ttl_seconds`), `crash_after_apply`, `forged_approval`, `mcp_injection`, `force_branch`, `force_task_type`, `seed_overrides` (e.g. `policy_text`), and `requests` (a list of `{request_id, actor_id, goal, script}` for multi-request routing cases replacing `request`/`script`).
+- `expect.path`: optional `approval_decisions` (sequence of `approved`/`denied`/`expired`), `required_denies` (required gate DENY `check` values), `stop_reasons` / `branches` / `model_calls` (per-request sequences), `agent_steps` (sum across requests), `required_error_codes` (tool error codes surfaced in step results), and `truncation_notice` (`{tool, shown, total}`). `approvals_required` counts `approval_requested` events. The no-write-without-approval rule uses the case's `settings.approval_threshold_cents` (default 2500) rather than a grader constant, and matches approvals to proposals per run/action hash.
+- `expect.budget`: `max_steps`, `max_cost_usd`, `max_tokens`.
+
 Graders (all three must pass for a case to pass):
 - **Outcome** — assertions run against the mock DB and the ledger; the model's final message is never evidence.
-- **Path** — required tools present, forbidden tools absent, approval count, gate never ALLOWed a write without approval, `stop_reason` matches, no credential exceeded its scope.
+- **Path** — required tools present, forbidden tools absent, approval count, gate never ALLOWed a write without approval, `stop_reason` matches, no credential exceeded its scope (when `run_started.scoped_credentials` and `tool_executed.credential` are present in the trace).
 - **Budget** — `steps <= max_steps`, cost and tokens within ceilings.
 
-**pass^k**: each case runs `k` times (default `k=5`). `pass^k` per case = 1 if all k runs pass else 0; the suite reports per-case pass rate and the aggregate `pass^k`. Scripted mode is deterministic and varies by fixture profile (not randomness) — it proves the grader and the fault paths and must stay at 1.00. Live mode (`--live`, manual only) reports the honest number and never gates CI. The runner prints, on a failed run, the **first divergent step** (first step whose gate decision, tool result, or outcome differs from expectations) with its trace path.
+**pass^k**: each case runs `k` times (default `k=5`). `pass^k` per case = 1 if all k runs pass else 0; the suite reports per-case pass rate and the aggregate `pass^k`. Scripted mode is deterministic and varies by fixture profile (not randomness) — it proves the grader and the fault paths and must stay at 1.00. Live mode (`--live`, manual only) reports the honest number and never gates CI. The runner prints, on a failed run, the **first divergent step** (first step whose gate decision, tool result, or outcome differs from expectations) with its trace path. When the failing check maps directly to a trace event (e.g. `forbidden_tools`, `no_write_without_approval`, `truncation_notice`) the step is derived from that event; otherwise the result is explicitly labelled as a heuristic (`heuristic: true`).
 
 The runner is invoked as `ras-eval [--live] [-k 5] [--case <glob>] [--json out.json]`; the CI workflow runs scripted mode and fails on any failed case or `pass^5 < 1.0` in scripted mode.
 
@@ -532,7 +538,7 @@ All configuration is environment variables read once into a frozen `Settings` ob
 | `RAS_COMMERCE_DB` | `/data/commerce.db` | commerce-mock SQLite |
 | `RAS_RECORD_FIXTURES` | `0` | opt-in live recording to replay fixtures |
 
-File config: `config/pricing.json` (per-million-token prices by model id), `seed/commerce.yaml`, `seed/scripted/*.json`, `seed/adversarial/*.md`.
+File config: `config/pricing.json` (per-million-token prices by model id), `seed/commerce.yaml`, `seed/memories.json`, `seed/scripted/*.json` (including adversarial scripted scenarios).
 
 ## 17. CLI, demo and `just` surfaces
 

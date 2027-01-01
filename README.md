@@ -10,7 +10,7 @@ No API key is required to run the demo: Scripted mode is the default and exercis
 flowchart LR
   CLI["ras CLI / just demo"] --> Router["Front-door Router"]
   Router -->|rule or small-model classify| Branch{"direct_answer | fixed_workflow | human | agent"}
-  Branch --> Loop["Agent Loop · ~60 lines core"]
+  Branch --> Loop["Agent Loop · bounded propose → gate → execute"]
   Loop --> Context["Structured Context Builder\ntrusted prefix + facts + action log + recent turns"]
   Loop --> Gate["Policy Gate\ndeterministic, memory-blind"]
   Gate -->|allow / require approval| Approval["Approvals · four-eyes + TTL"]

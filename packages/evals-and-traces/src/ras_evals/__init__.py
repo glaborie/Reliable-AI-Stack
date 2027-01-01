@@ -10,6 +10,7 @@ from .graders import (
 )
 from .tracing import (
     EVENT_REQUIRED_FIELDS,
+    MAX_RECENT_TURNS,
     TraceWriter,
     load_trace,
     sanitize_result_summary,
@@ -19,6 +20,7 @@ from .viewer import render_viewer, write_viewer
 
 __all__ = [
     "EVENT_REQUIRED_FIELDS",
+    "MAX_RECENT_TURNS",
     "TraceWriter",
     "discover_cases",
     "first_divergent_step",
