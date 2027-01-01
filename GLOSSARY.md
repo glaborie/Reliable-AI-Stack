@@ -17,15 +17,31 @@ A **Request**'s text, carried into the **Context** of every **Turn** verbatim.
 _Avoid_: Prompt, query
 
 **Actor**:
-The authenticated person a **Request** acts for; every **Policy Gate** check and every **Scoped Credential** is evaluated against the **Actor**.
+The authenticated person a **Request** acts for; every **Policy Gate** check and every **Scoped Credential** is evaluated against the **Actor**. An **Actor Role** (`customer`, `approver`, `service`, `admin`) is stored in the `actors` table; approvers must hold `approver`.
 _Avoid_: User, account
 
+**Principal**:
+The verified identity carried by a signed token or API key: subject id, role, scopes, expiry, optional token id. Used by **Authentication** to bind a **Request**'s actor and approver.
+_Avoid_: User session, login
+
+**Authentication**:
+Verification of a caller's **Principal** via HMAC-signed bearer tokens (`ras auth issue-token`), API keys, and four-eyes approver tokens. Off by default for the scripted demo.
+_Avoid_: AuthN, login flow
+
 **Router**:
-The front door that sends each **Request** to its **Route** before any model loop runs.
+The front door that sends each **Request** to its **Route** before any model loop runs: deterministic rules, then semantic prototypes, then a small-model classifier.
 _Avoid_: Classifier, dispatcher, intent detector
 
+**Semantic Routing**:
+The router stage that matches a **Goal** against prototype examples using a deterministic **HashEmbedder** and cosine similarity threshold/margin; hits skip the model and set `method="semantic"` with `rule_id="prototype:<id>"`.
+_Avoid_: Embedding router, vector search
+
+**Semantic Cache**:
+A scoped cache of completed `direct_answer`/`fixed_workflow` outputs keyed by goal similarity, `(actor, tenant, policy_version)`, with TTL and LRU or SQLite persistence. Never caches agent/write outcomes.
+_Avoid_: Response cache, memoization
+
 **Route**:
-One of the four branches the **Router** selects: direct answer, fixed workflow, **Agent**, or **Human**.
+One of the four branches the **Router** selects — direct answer, fixed workflow, **Agent**, or **Human** — with a method (`rule`, `semantic`, `model`, or `fallback`) and confidence.
 _Avoid_: Intent, category, path
 
 **Task Type**:
@@ -53,11 +69,15 @@ The durable record of one **Turn**, numbered within its **Run**: what the model 
 _Avoid_: Iteration, message, cycle
 
 **Loop Limit**:
-A hard, code-enforced bound on a **Run** — **Steps**, tokens, wall-clock time, cost, or a repeated identical **Proposal** — that ends the **Run**.
-_Avoid_: Budget, guardrail
+A hard, code-enforced bound on one **Run** — **Steps**, tokens, wall-clock time (from `started_at`, including approval wait), cost, or a repeated identical **Proposal** (retryable errors exempt) — that ends the **Run**.
+_Avoid_: Guardrail
+
+**Budget**:
+A persistent cross-request ceiling on cost, tokens, or request count for an **Actor**, **Tenant** (`RAS_TENANT_ID`), or global scope, over UTC daily/monthly windows. Distinct from a **Loop Limit**; exceeding it ends with `budget_exceeded` before routing/model calls.
+_Avoid_: Quota, rate limit
 
 **Stop Reason**:
-The enumerated cause a **Run** ended: goal completed, needs a human, hit a **Loop Limit**, stuck, or error.
+The enumerated cause a **Request**/**Run** ended: goal completed, needs a human, hit a **Loop Limit**, stuck, error, **Budget** exceeded, or guardrail blocked.
 
 **Scripted Model**:
 A **Model Client** mode that returns hand-written **Proposals** from a fixture, so the system runs and tests with no API key.
@@ -128,6 +148,18 @@ The recorded source and kind of a **Confirmed Fact** or **Memory** entry.
 The deterministic, non-model function that answers allow, deny, or require approval for every **Proposal** before anything executes.
 _Avoid_: Guardrail, filter, moderation, safety check
 
+**Guardrail**:
+Deterministic text safety checks (prompt injection, blocked topics/phrases, required citations, length) on input, tool output, and output, returning allow/block/redact. Enforces text safety, not action permission — that is the **Policy Gate**.
+_Avoid_: Policy check, filter
+
+**DLP**:
+Data-loss prevention: deterministic detection and redaction of PII/secrets (email, phone, card, SSN, API keys, tokens, custom patterns) in input, tool output, output, traces, and logs. Runs directly or inside a **Guardrail** pipeline; marker `[REDACTED]`.
+_Avoid_: Redaction filter, scrubber
+
+**Tenant**:
+A scope identifier (`RAS_TENANT_ID`) used for **Semantic Cache** isolation and **Budget** accounting.
+_Avoid_: Organization, workspace
+
 **Approval**:
 A named approver's recorded consent to one exact action, bound to that action's **Action Hash** and an expiry.
 _Avoid_: Confirmation, consent prompt
@@ -165,8 +197,20 @@ The property that a **Run** survives crashes and timeouts by resuming from recor
 ## Testing and observability
 
 **Trace**:
-The append-only event log of one **Run**: what the model saw, what it proposed, what the **Policy Gate** decided, what the **Tools** returned.
-_Avoid_: Log, telemetry, span
+The append-only event log of one **Run**: what the model saw, what it proposed, what the **Policy Gate** decided, what the **Tools** returned, and guardrail/DLP decisions. Validated on write; canonical artifact for evals/viewer.
+_Avoid_: Log, telemetry
+
+**Observability**:
+The optional instrumentation surface around a **Run**: in-process **Metrics** (counters/gauges/histograms with Prometheus text), **Spans** (OpenTelemetry-shaped JSONL), structured JSON **Logs**, and trace summarization. Disabled by default.
+_Avoid_: Monitoring stack, dashboard
+
+**Metrics**:
+Counters, gauges, and histograms in `MetricsRegistry`, labelled with bounded-cardinality values (route/method/tool/decision/reason), exportable as Prometheus text or snapshot JSON.
+_Avoid_: Charts, stats
+
+**Span**:
+A timed, attributed unit of work (request/run/turn/gate/tool) recorded by `SpanRecorder` with `trace_id` = Run id, parent/child ids, status, and JSONL export.
+_Avoid_: Trace event (a Trace is the event log; a Span is timing metadata)
 
 **Outcome Check**:
 Verification against real system state after a **Run** (for example, exactly one refund exists), never against the model's final message.
