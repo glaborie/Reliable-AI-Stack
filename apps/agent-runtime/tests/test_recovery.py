@@ -19,6 +19,12 @@ from ras_contracts import (
     ToolResult,
 )
 from ras_runtime.approvals import FixedApprovalSource
+from ras_runtime.budget import (
+    BudgetLimit,
+    BudgetManager,
+    BudgetPolicy,
+    SQLiteBudgetLedger,
+)
 from ras_runtime.commerce import OrderNotFound
 from ras_runtime.config import Settings
 from ras_runtime.loop import AgentLoop
@@ -633,3 +639,111 @@ async def test_run_conflict_resumes_existing_run(tmp_path: Path) -> None:
     assert result.run_id == "run_existing"
     assert result.stop_reason == StopReason.completed
     assert len(store.list_runs()) == 1
+
+def _usage_totals(budget: BudgetManager, actor_id: str) -> tuple[int, int]:
+    for item in budget.usage(actor_id, "default"):
+        if item.scope_type == "actor" and item.period == "day":
+            return item.tokens, item.requests
+    raise AssertionError("actor day usage not found")
+
+
+async def test_budget_over_limit_usage_is_recorded_and_blocks_next_request(
+    tmp_path: Path,
+) -> None:
+    policy = BudgetPolicy(
+        actor_daily=BudgetLimit(tokens=100),
+        actor_monthly=BudgetLimit(),
+        tenant_daily=BudgetLimit(),
+        tenant_monthly=BudgetLimit(),
+    )
+    budget = BudgetManager(SQLiteBudgetLedger(tmp_path / "budget.db", policy))
+    db = tmp_path / "reliable.db"
+    store = SQLiteStateStore(db)
+    commerce = FakeCommerce()
+    service = RequestService(
+        ScriptedModelClient(SCRIPTED / "featured_refund.json"),
+        commerce,
+        store,
+        Settings(trace_dir=str(tmp_path / "traces"), semantic_cache_enabled=False),
+        state=store,
+        approval_source=FixedApprovalSource("approved", "appr_001"),
+        budget=budget,
+        router_model_client=ScriptedModelClient(SCRIPTED / "empty.json"),
+    )
+    first = await service.handle("req_budget_over_1", "cus_1042", GOAL)
+    assert first.stop_reason == StopReason.completed
+    assert _usage_totals(budget, "cus_1042") == (250, 1)
+    second = await service.handle("req_budget_over_2", "cus_1042", GOAL)
+    assert second.stop_reason == StopReason.budget_exceeded
+    assert second.detail is not None
+    assert "actor_day_tokens_exceeded" in second.detail
+
+
+async def test_resume_and_recover_skip_budget_preflight_without_double_counting(
+    tmp_path: Path,
+) -> None:
+    budget_db = tmp_path / "budget.db"
+    policy = BudgetPolicy(
+        actor_daily=BudgetLimit(tokens=1000),
+        actor_monthly=BudgetLimit(),
+        tenant_daily=BudgetLimit(),
+        tenant_monthly=BudgetLimit(),
+    )
+    budget = BudgetManager(SQLiteBudgetLedger(budget_db, policy))
+    db = tmp_path / "reliable.db"
+    store = SQLiteStateStore(db)
+    commerce = FakeCommerce()
+    settings = Settings(trace_dir=str(tmp_path / "traces"), semantic_cache_enabled=False)
+    first_service = RequestService(
+        ScriptedModelClient(SCRIPTED / "featured_refund.json"),
+        commerce,
+        store,
+        settings,
+        state=store,
+        approval_source=None,
+        budget=budget,
+        router_model_client=ScriptedModelClient(SCRIPTED / "empty.json"),
+    )
+    paused = await first_service.handle(REQUEST_ID, "cus_1042", GOAL)
+    assert paused.awaiting_approval is not None
+    assert paused.run is not None
+    assert _usage_totals(budget, "cus_1042") == (160, 1)
+
+    repeated = await first_service.handle(REQUEST_ID, "cus_1042", GOAL)
+    assert repeated.awaiting_approval is not None
+    assert _usage_totals(budget, "cus_1042") == (160, 1)
+
+    recovered = await first_service.recover_pending()
+    assert len(recovered) == 1
+    assert recovered[0].awaiting_approval is not None
+    assert _usage_totals(budget, "cus_1042") == (160, 1)
+
+    exhausted_policy = BudgetPolicy(
+        actor_daily=BudgetLimit(tokens=100),
+        actor_monthly=BudgetLimit(),
+        tenant_daily=BudgetLimit(),
+        tenant_monthly=BudgetLimit(),
+    )
+    exhausted_budget = BudgetManager(SQLiteBudgetLedger(budget_db, exhausted_policy))
+    resume_store = SQLiteStateStore(db)
+    resume_service = RequestService(
+        ScriptedModelClient(SCRIPTED / "featured_refund.json", start_turn=3),
+        commerce,
+        resume_store,
+        settings,
+        state=resume_store,
+        approval_source=FixedApprovalSource("approved", "appr_001"),
+        budget=exhausted_budget,
+        router_model_client=ScriptedModelClient(SCRIPTED / "empty.json"),
+    )
+    outcomes = await resume_service.recover_pending()
+    assert len(outcomes) == 1
+    assert outcomes[0].stop_reason == StopReason.completed
+    assert outcomes[0].run is not None
+    assert len(outcomes[0].run.steps) == 4
+    assert len(commerce.refunds) == 1
+    assert _usage_totals(exhausted_budget, "cus_1042") == (250, 1)
+
+    repeated_resume = await resume_service.resume_run(paused.run.run_id)
+    assert repeated_resume.stop_reason == StopReason.completed
+    assert _usage_totals(exhausted_budget, "cus_1042") == (250, 1)

@@ -194,8 +194,13 @@ class BudgetLedger(Protocol):
         *,
         cost_usd: Decimal | int | str = _ZERO,
         tokens: int = 0,
+        requests: int = 1,
+        run_id: str | None = None,
+        step_no: int = 0,
         now: datetime | float | None = None,
     ) -> BudgetDecision: ...
+
+    def last_counted_step(self, run_id: str) -> int: ...
 
     def remaining(
         self,
@@ -247,6 +252,7 @@ class InMemoryBudgetLedger:
     def __init__(self, policy: BudgetPolicy) -> None:
         self.policy = policy
         self._rows: dict[ScopeKey, _UsageRow] = {}
+        self._run_steps: dict[str, int] = {}
         self._lock = threading.Lock()
 
     def _snapshot(self, keys: list[ScopeKey]) -> dict[ScopeKey, _UsageRow]:
@@ -278,23 +284,33 @@ class InMemoryBudgetLedger:
         *,
         cost_usd: Decimal | int | str = _ZERO,
         tokens: int = 0,
+        requests: int = 1,
+        run_id: str | None = None,
+        step_no: int = 0,
         now: datetime | float | None = None,
     ) -> BudgetDecision:
         cost, token_count = _validate_delta(cost_usd, tokens)
+        if requests < 0:
+            raise ValueError("requests must be non-negative")
         windows = _windows(self.policy, actor_id, tenant_id, now)
         with self._lock:
             existing = self._snapshot([w.key for w in windows])
-            decision = _decide(windows, existing, _Delta(cost, token_count, 1))
-            if decision.allowed:
-                for window in windows:
-                    row = self._rows.get(window.key)
-                    if row is None:
-                        row = _UsageRow()
-                        self._rows[window.key] = row
-                    row.cost_usd += cost
-                    row.tokens += token_count
-                    row.requests += 1
+            decision = _decide(windows, existing, _Delta(cost, token_count, requests))
+            for window in windows:
+                row = self._rows.get(window.key)
+                if row is None:
+                    row = _UsageRow()
+                    self._rows[window.key] = row
+                row.cost_usd += cost
+                row.tokens += token_count
+                row.requests += requests
+            if run_id is not None and step_no > self._run_steps.get(run_id, 0):
+                self._run_steps[run_id] = step_no
         return decision
+
+    def last_counted_step(self, run_id: str) -> int:
+        with self._lock:
+            return self._run_steps.get(run_id, 0)
 
     def remaining(
         self,
@@ -345,6 +361,14 @@ class SQLiteBudgetLedger:
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS budget_run_steps (
+                    run_id TEXT PRIMARY KEY,
+                    step_no INTEGER NOT NULL
+                )
+                """
+            )
 
     def close(self) -> None:
         self._conn.close()
@@ -368,6 +392,7 @@ class SQLiteBudgetLedger:
         existing: Mapping[ScopeKey, _UsageRow],
         cost: Decimal,
         tokens: int,
+        requests: int,
     ) -> None:
         for window in windows:
             row = existing.get(window.key, _UsageRow())
@@ -385,7 +410,7 @@ class SQLiteBudgetLedger:
                     *window.key,
                     str(row.cost_usd + cost),
                     row.tokens + tokens,
-                    row.requests + 1,
+                    row.requests + requests,
                 ),
             )
 
@@ -411,22 +436,42 @@ class SQLiteBudgetLedger:
         *,
         cost_usd: Decimal | int | str = _ZERO,
         tokens: int = 0,
+        requests: int = 1,
+        run_id: str | None = None,
+        step_no: int = 0,
         now: datetime | float | None = None,
     ) -> BudgetDecision:
         cost, token_count = _validate_delta(cost_usd, tokens)
+        if requests < 0:
+            raise ValueError("requests must be non-negative")
         windows = _windows(self.policy, actor_id, tenant_id, now)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = self._load([w.key for w in windows])
-                decision = _decide(windows, existing, _Delta(cost, token_count, 1))
-                if decision.allowed:
-                    self._write(windows, existing, cost, token_count)
+                decision = _decide(windows, existing, _Delta(cost, token_count, requests))
+                self._write(windows, existing, cost, token_count, requests)
+                if run_id is not None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO budget_run_steps (run_id, step_no) VALUES (?, ?)
+                        ON CONFLICT (run_id) DO UPDATE SET
+                            step_no = MAX(budget_run_steps.step_no, excluded.step_no)
+                        """,
+                        (run_id, step_no),
+                    )
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
         return decision
+
+    def last_counted_step(self, run_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT step_no FROM budget_run_steps WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
 
     def remaining(
         self,
@@ -486,9 +531,24 @@ class BudgetManager:
         *,
         cost_usd: Decimal | int | str = _ZERO,
         tokens: int = 0,
+        requests: int = 1,
+        run_id: str | None = None,
+        step_no: int = 0,
         now: datetime | float | None = None,
     ) -> BudgetDecision:
-        return self.ledger.record(actor_id, tenant_id, cost_usd=cost_usd, tokens=tokens, now=now)
+        return self.ledger.record(
+            actor_id,
+            tenant_id,
+            cost_usd=cost_usd,
+            tokens=tokens,
+            requests=requests,
+            run_id=run_id,
+            step_no=step_no,
+            now=now,
+        )
+
+    def last_counted_step(self, run_id: str) -> int:
+        return self.ledger.last_counted_step(run_id)
 
     def remaining(
         self,

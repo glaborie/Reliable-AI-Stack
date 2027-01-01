@@ -224,6 +224,36 @@ async def _handle_request(
         await mcp.shutdown()
 
 
+async def _resume_request(
+    settings: Settings,
+    state: StateStore,
+    *,
+    run_id: str,
+    scenario: Path | None,
+    approver: str,
+    approval_answer: str | None,
+    human_answer: str | None,
+    mcp_injection: bool,
+    start_turn: int,
+) -> Outcome:
+    mcp = _mcp_client(mcp_injection)
+    await mcp.start()
+    try:
+        service = _build_service(
+            settings,
+            state,
+            scenario=scenario,
+            approver=approver,
+            approval_answer=approval_answer,
+            human_answer=human_answer,
+            mcp_client=mcp,
+            start_turn=start_turn,
+        )
+        return await service.resume_run(run_id)
+    finally:
+        await mcp.shutdown()
+
+
 def _pending_runs(state: StateStore) -> list[RunRecord]:
     records: list[RunRecord] = []
     for status in ("running", "awaiting_approval"):
@@ -267,7 +297,7 @@ async def _resume_all(
                 mcp_client=mcp,
                 start_turn=start_turn,
             )
-            outcome = await service.handle(record.request_id, record.actor_id, record.goal)
+            outcome = await service.resume_run(record.run_id)
             typer.echo(f"run_id={record.run_id}")
             try:
                 _render_outcome(outcome)
@@ -358,12 +388,10 @@ def resume(
     )
     start_turn = len(state.steps_for(run_id))
     outcome = asyncio.run(
-        _handle_request(
+        _resume_request(
             settings,
             state,
-            request_id=record.request_id,
-            actor_id=record.actor_id,
-            goal=record.goal,
+            run_id=run_id,
             scenario=scenario,
             approver=resolved_approver,
             approval_answer=approval_answer,

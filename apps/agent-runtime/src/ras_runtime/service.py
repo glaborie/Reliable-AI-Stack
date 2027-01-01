@@ -48,6 +48,7 @@ from .observability import (
     log_event,
     set_log_context,
 )
+from .resume import resume_run
 from .router import Router
 from .semantic import (
     SAFE_CACHE_METHODS,
@@ -182,12 +183,29 @@ def _budget_detail(decision: BudgetDecision) -> str:
     return f"budget_exceeded code={decision.code} remaining={remaining}"
 
 
-def _outcome_usage(outcome: Outcome) -> tuple[Decimal, int]:
+def _outcome_usage(outcome: Outcome, since_step: int = 0) -> tuple[Decimal, int, int]:
     if outcome.run is None:
-        return Decimal("0"), 0
-    cost = sum((step.cost_usd for step in outcome.run.steps), Decimal("0"))
-    tokens = sum(step.tokens_in + step.tokens_out for step in outcome.run.steps)
-    return cost, tokens
+        return Decimal("0"), 0, 0
+    steps = [step for step in outcome.run.steps if step.step_no > since_step]
+    cost = sum((step.cost_usd for step in steps), Decimal("0"))
+    tokens = sum(step.tokens_in + step.tokens_out for step in steps)
+    max_step = max((step.step_no for step in steps), default=0)
+    return cost, tokens, max_step
+
+
+def _resume_route(record: RunRecord) -> Route:
+    payload = {key: value for key, value in record.route_json.items() if key != "latency_ms"}
+    try:
+        return Route.model_validate(payload)
+    except ValueError:
+        branch, task_type = AgentLoop._route_from_record(record)
+        return Route(
+            branch=branch,
+            task_type=task_type,
+            method="fallback",
+            confidence=0.0,
+            rule_id=None,
+        )
 
 
 class RequestService:
@@ -435,42 +453,58 @@ class RequestService:
                     else None
                 )
                 outcome = await self._handle(request_id, actor_id, goal)
-                if span is not None:
-                    span.set_attribute("branch", outcome.route.branch.value)
-                    span.set_attribute("task_type", outcome.route.task_type.value)
-                    if outcome.stop_reason is not None:
-                        span.set_attribute("stop_reason", outcome.stop_reason.value)
-                if self._budget is not None and outcome.stop_reason != StopReason.budget_exceeded:
-                    cost, tokens = _outcome_usage(outcome)
-                    decision = self._budget.record(
-                        actor_id,
-                        self._settings.tenant_id,
-                        cost_usd=cost,
-                        tokens=tokens,
-                    )
-                    self._record_budget_decision(decision, "record")
-                if self._metrics is not None:
-                    label = (
-                        outcome.stop_reason.value
-                        if outcome.stop_reason is not None
-                        else "awaiting_approval"
-                    )
-                    self._metrics.record_request(
-                        outcome.route.branch.value,
-                        outcome.route.task_type.value,
-                        label,
-                    )
-                self._log(
-                    "request_completed",
-                    branch=outcome.route.branch.value,
-                    task_type=outcome.route.task_type.value,
-                    stop_reason=(
-                        outcome.stop_reason.value if outcome.stop_reason is not None else None
-                    ),
-                )
+                self._complete_outcome(outcome, actor_id, span)
                 return outcome
         finally:
             clear_log_context()
+
+    def _complete_outcome(self, outcome: Outcome, actor_id: str, span: Any) -> None:
+        if span is not None:
+            span.set_attribute("branch", outcome.route.branch.value)
+            span.set_attribute("task_type", outcome.route.task_type.value)
+            if outcome.stop_reason is not None:
+                span.set_attribute("stop_reason", outcome.stop_reason.value)
+        self._record_budget_usage(outcome, actor_id)
+        if self._metrics is not None:
+            label = (
+                outcome.stop_reason.value
+                if outcome.stop_reason is not None
+                else "awaiting_approval"
+            )
+            self._metrics.record_request(
+                outcome.route.branch.value,
+                outcome.route.task_type.value,
+                label,
+            )
+        self._log(
+            "request_completed",
+            branch=outcome.route.branch.value,
+            task_type=outcome.route.task_type.value,
+            stop_reason=(outcome.stop_reason.value if outcome.stop_reason is not None else None),
+        )
+
+    def _record_budget_usage(self, outcome: Outcome, actor_id: str) -> None:
+        if self._budget is None or outcome.stop_reason == StopReason.budget_exceeded:
+            return
+        if outcome.run is None:
+            decision = self._budget.record(actor_id, self._settings.tenant_id)
+            self._record_budget_decision(decision, "record")
+            return
+        run = outcome.run
+        last_counted = self._budget.last_counted_step(run.run_id)
+        cost, tokens, max_step = _outcome_usage(outcome, last_counted)
+        if max_step == 0:
+            return
+        decision = self._budget.record(
+            actor_id,
+            self._settings.tenant_id,
+            cost_usd=cost,
+            tokens=tokens,
+            requests=1 if last_counted == 0 else 0,
+            run_id=run.run_id,
+            step_no=max_step,
+        )
+        self._record_budget_decision(decision, "record")
 
     async def _handle(self, request_id: str, actor_id: str, goal: str) -> Outcome:
         if self._budget is not None:
@@ -662,8 +696,62 @@ class RequestService:
             if record.run_id in seen:
                 continue
             seen.add(record.run_id)
-            outcomes.append(await self.handle(record.request_id, record.actor_id, record.goal))
+            outcomes.append(await self._resume_record(record))
         return outcomes
+
+    async def resume_run(self, run_id: str) -> Outcome:
+        record = self._state.get_run(run_id)
+        if record is None:
+            raise LookupError(f"run {run_id} not found")
+        return await self._resume_record(record)
+
+    async def _resume_record(self, record: RunRecord) -> Outcome:
+        set_log_context(
+            request_id=record.request_id,
+            actor_id=record.actor_id,
+            tenant_id=self._settings.tenant_id,
+        )
+        try:
+            with contextlib.ExitStack() as stack:
+                span = (
+                    stack.enter_context(
+                        self._spans.span(
+                            "request",
+                            attributes={
+                                "request_id": record.request_id,
+                                "actor_id": record.actor_id,
+                            },
+                        )
+                    )
+                    if self._spans is not None
+                    else None
+                )
+                loop = self._get_loop()
+                if self._spans is not None:
+                    with self._spans.span(
+                        "run",
+                        attributes={
+                            "request_id": record.request_id,
+                            "actor_id": record.actor_id,
+                        },
+                    ) as run_span:
+                        run = await resume_run(loop, record)
+                        if run.stop_reason is not None:
+                            run_span.set_attribute("stop_reason", run.stop_reason.value)
+                else:
+                    run = await resume_run(loop, record)
+                outcome = Outcome(
+                    record.request_id,
+                    _resume_route(record),
+                    run.stop_reason,
+                    run=run,
+                    detail=run.detail,
+                    awaiting_approval=run.awaiting_approval,
+                )
+                self._complete_outcome(outcome, record.actor_id, span)
+                return outcome
+        finally:
+            clear_log_context()
 
     def _trace_non_agent(
         self,
