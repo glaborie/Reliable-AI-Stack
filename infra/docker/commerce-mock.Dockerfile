@@ -16,4 +16,4 @@ ENV PATH="/app/.venv/bin:$PATH"
 ENV RAS_COMMERCE_DB=/data/commerce.db
 EXPOSE 8001
 
-CMD ["uvicorn", "ras_commerce_mock.app:app", "--host", "0.0.0.0", "--port", "8001"]
+CMD ["uvicorn", "ras_commerce_mock.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8001"]

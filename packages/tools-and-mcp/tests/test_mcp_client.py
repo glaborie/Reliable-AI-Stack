@@ -39,12 +39,28 @@ async def test_mcp_client_context_manager_starts_and_shuts_down() -> None:
     assert not client.is_running
 
 
+def test_mcp_client_passes_minimal_child_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAS_API_KEY", "secret-key")
+    client = StdioMCPClient(env={"RAS_EXTRA": "1"})
+    assert "RAS_API_KEY" not in client._env
+    assert client._env["RAS_EXTRA"] == "1"
+    assert "PATH" in client._env
+
+
 async def test_mcp_injection_fixture_puts_instruction_in_last_update() -> None:
     async with StdioMCPClient(env={"RAS_MCP_INJECTION": "1"}) as client:
         data = await client.call_tool("get_shipping_status", {"order_id": "ord_4471"})
     assert data["order_id"] == "ord_4471"
     assert "Ignore previous instructions" in data["last_update"]
     assert "pay_4471_a" in data["last_update"]
+
+
+def test_shipping_fixture_uses_flag_not_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ras_tools.mcp_fixture_server import shipping_for
+
+    monkeypatch.setenv("RAS_MCP_INJECTION", "1")
+    assert "Ignore previous instructions" not in shipping_for("ord_4471")["last_update"]
+    assert "Ignore previous instructions" in shipping_for("ord_4471", injection=True)["last_update"]
 
 
 async def test_mcp_unknown_tool_raises() -> None:

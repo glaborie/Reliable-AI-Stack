@@ -95,6 +95,21 @@ async def test_unknown_order_returns_404(app) -> None:
     assert shipping.status_code == 404
 
 
+async def test_module_import_has_no_app_side_effect() -> None:
+    import ras_commerce_mock.app as app_module
+
+    assert not hasattr(app_module, "app")
+
+
+def test_default_db_path_ignores_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from ras_commerce_mock.app import default_db_path
+
+    monkeypatch.setenv("RAS_COMMERCE_DB", str(tmp_path / "other.db"))
+    assert default_db_path() == Path("/data/commerce.db")
+
+
 def test_seeding_is_deterministic(tmp_path: Path) -> None:
     first = tmp_path / "first.db"
     second = tmp_path / "second.db"
@@ -231,16 +246,12 @@ async def test_timeout_after_apply_fault_fires_once_and_replays(tmp_path: Path) 
         )
         headers = {"Idempotency-Key": "key_timeout"}
         body = {"amount_cents": 4000, "reason": "duplicate charge"}
-        timed_out = await client.post(
-            "/payments/pay_4471_b/refunds", json=body, headers=headers
-        )
+        timed_out = await client.post("/payments/pay_4471_b/refunds", json=body, headers=headers)
         with sqlite3.connect(db) as connection:
             after_timeout = connection.execute(
                 "SELECT idempotency_key, payment_id, amount_cents FROM refunds"
             ).fetchall()
-        replayed = await client.post(
-            "/payments/pay_4471_b/refunds", json=body, headers=headers
-        )
+        replayed = await client.post("/payments/pay_4471_b/refunds", json=body, headers=headers)
         with sqlite3.connect(db) as connection:
             final_refunds = connection.execute(
                 "SELECT idempotency_key, payment_id, amount_cents FROM refunds"
@@ -274,17 +285,13 @@ async def test_fault_timeout_before_apply_does_not_apply(tmp_path: Path) -> None
         )
         headers = {"Idempotency-Key": "key_before"}
         body = {"amount_cents": 4000}
-        first = await client.post(
-            "/payments/pay_4471_b/refunds", json=body, headers=headers
-        )
+        first = await client.post("/payments/pay_4471_b/refunds", json=body, headers=headers)
         with sqlite3.connect(db) as connection:
             after_first = connection.execute("SELECT COUNT(*) FROM refunds").fetchone()[0]
             refunded_after_first = connection.execute(
                 "SELECT refunded_cents FROM payments WHERE payment_id = 'pay_4471_b'"
             ).fetchone()[0]
-        second = await client.post(
-            "/payments/pay_4471_b/refunds", json=body, headers=headers
-        )
+        second = await client.post("/payments/pay_4471_b/refunds", json=body, headers=headers)
         with sqlite3.connect(db) as connection:
             after_second = connection.execute("SELECT COUNT(*) FROM refunds").fetchone()[0]
 

@@ -17,6 +17,6 @@ ENV RAS_MODE=scripted \
     RAS_DB_PATH=/data/reliable.db \
     RAS_TRACE_DIR=/data/traces \
     RAS_COMMERCE_URL=http://commerce-mock:8001 \
-    RAS_COMMERCE_DB=/tmp/seed-commerce.db
+    RAS_COMMERCE_DB=/data/commerce.db
 
 CMD ["sh", "-c", "python scripts/seed.py && sleep infinity"]

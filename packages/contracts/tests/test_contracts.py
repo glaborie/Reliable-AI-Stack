@@ -10,6 +10,7 @@ from ras_contracts import (
     ApprovalOutcome,
     ApprovalRequest,
     AskHumanArgs,
+    FaultBody,
     FinishArgs,
     GateDecision,
     GateDecisionType,
@@ -18,6 +19,7 @@ from ras_contracts import (
     ModelResponse,
     Proposal,
     ProposalBatch,
+    RefundBody,
     Request,
     Route,
     RouteBranch,
@@ -101,6 +103,8 @@ SAMPLES: list[BaseModel] = [
         usage=Usage(tokens_in=10, tokens_out=5),
         raw={},
     ),
+    RefundBody(amount_cents=4000, reason="duplicate charge"),
+    FaultBody(endpoint="POST /payments/*/refunds", mode="timeout-after-apply", count=1),
 ]
 
 

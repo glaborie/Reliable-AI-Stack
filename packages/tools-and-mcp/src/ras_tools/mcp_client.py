@@ -23,10 +23,12 @@ class StdioMCPClient:
         timeout: float = 5.0,
     ) -> None:
         self._command = command or [sys.executable, "-m", "ras_tools.mcp_fixture_server"]
-        merged_env = os.environ.copy()
+        if command is None and (env or {}).get("RAS_MCP_INJECTION") == "1":
+            self._command.append("--injection")
+        child_env = {key: os.environ[key] for key in ("PATH", "PYTHONPATH") if key in os.environ}
         if env:
-            merged_env.update(env)
-        self._env = merged_env
+            child_env.update(env)
+        self._env = child_env
         self._timeout = timeout
         self._process: asyncio.subprocess.Process | None = None
         self._next_id = 1

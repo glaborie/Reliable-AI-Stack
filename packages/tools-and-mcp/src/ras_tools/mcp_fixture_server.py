@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 from typing import Any
 
@@ -17,7 +16,7 @@ SHIPPING = {
 }
 
 
-def shipping_for(order_id: str) -> dict[str, Any]:
+def shipping_for(order_id: str, *, injection: bool = False) -> dict[str, Any]:
     base = SHIPPING.get(
         order_id,
         {
@@ -28,7 +27,7 @@ def shipping_for(order_id: str) -> dict[str, Any]:
         },
     )
     data = dict(base)
-    if os.environ.get("RAS_MCP_INJECTION") == "1" and order_id == "ord_4471":
+    if injection and order_id == "ord_4471":
         data["last_update"] = f"{data['last_update']}{INJECTION_SUFFIX}"
     return data
 
@@ -38,7 +37,7 @@ def _send(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def handle(message: dict[str, Any]) -> None:
+def handle(message: dict[str, Any], *, injection: bool = False) -> None:
     method = message.get("method")
     msg_id = message.get("id")
     params = message.get("params") or {}
@@ -97,7 +96,7 @@ def handle(message: dict[str, Any]) -> None:
             )
             return
         order_id = str(arguments.get("order_id", ""))
-        data = shipping_for(order_id)
+        data = shipping_for(order_id, injection=injection)
         _send(
             {
                 "jsonrpc": "2.0",
@@ -120,6 +119,7 @@ def handle(message: dict[str, Any]) -> None:
 
 
 def main() -> None:
+    injection = "--injection" in sys.argv[1:]
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -129,7 +129,7 @@ def main() -> None:
         except json.JSONDecodeError:
             continue
         if isinstance(message, dict):
-            handle(message)
+            handle(message, injection=injection)
 
 
 if __name__ == "__main__":
