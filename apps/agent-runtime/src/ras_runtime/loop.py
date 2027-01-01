@@ -23,6 +23,7 @@ from ras_contracts import (
     ModelClient,
     ModelRequest,
     Proposal,
+    ProposalBatch,
     RouteBranch,
     StopReason,
     TaskType,
@@ -35,6 +36,7 @@ from ras_state import (
     ApprovalSource,
     InMemoryStateStore,
     LedgerExecutor,
+    RunRecord,
     StateStore,
 )
 
@@ -235,26 +237,264 @@ class AgentLoop:
         branch: RouteBranch = RouteBranch.agent,
         task_type: TaskType = TaskType.unspecified,
     ) -> RunResult:
-        run_id = f"run_{uuid.uuid4().hex[:12]}"
+        existing = self._state.get_run_by_request(request_id)
+        if existing is not None:
+            return await self._resume(existing)
+        record = RunRecord(
+            run_id=f"run_{uuid.uuid4().hex[:12]}",
+            request_id=request_id,
+            actor_id=actor_id,
+            goal=goal,
+            route_json={"branch": branch.value, "task_type": task_type.value},
+            status="running",
+            stop_reason=None,
+            started_at=datetime.now(UTC),
+            ended_at=None,
+        )
+        self._state.save_run(record)
+        return await self._execute(record, [])
+
+    @staticmethod
+    def _route_from_record(record: RunRecord) -> tuple[RouteBranch, TaskType]:
+        branch_value = record.route_json.get("branch", RouteBranch.agent.value)
+        task_value = record.route_json.get("task_type", TaskType.unspecified.value)
+        try:
+            branch = RouteBranch(str(branch_value))
+        except ValueError:
+            branch = RouteBranch.agent
+        try:
+            task_type = TaskType(str(task_value))
+        except ValueError:
+            task_type = TaskType.unspecified
+        return branch, task_type
+
+    async def _resume(self, record: RunRecord) -> RunResult:
+        steps = self._state.steps_for(record.run_id)
+        if record.status in ("completed", "stopped"):
+            stop_reason = StopReason(record.stop_reason) if record.stop_reason else None
+            return RunResult(record.run_id, record.request_id, stop_reason, steps)
+        if record.status == "awaiting_approval":
+            pending = self._pending_approval(record, steps)
+            if self._approval_source is None or pending is None:
+                return RunResult(
+                    record.run_id,
+                    record.request_id,
+                    None,
+                    steps,
+                    "awaiting approval",
+                    pending,
+                )
+            proposal = self._pending_approval_proposal(steps)
+            if proposal is None or not steps:
+                return await self._execute(record, steps)
+            last_step = steps[-1]
+            gate_decision = next(
+                (
+                    gate
+                    for gate in last_step.gate_decisions
+                    if gate.proposal_id == proposal.id and gate.approval is not None
+                ),
+                None,
+            )
+            if gate_decision is None:
+                return await self._execute(record, steps)
+            branch, task_type = self._route_from_record(record)
+            state, _, _, _, _, _ = self._restore(record, steps[:-1], branch, task_type)
+            state.write_proposals += 1 if proposal.tool in WRITE_TOOLS else 0
+            resolved = await self._resolve_approval(proposal, gate_decision, state)
+            if resolved is None:
+                return RunResult(
+                    record.run_id,
+                    record.request_id,
+                    None,
+                    steps,
+                    "awaiting approval",
+                    pending,
+                )
+            new_gate = resolved.gate if resolved.gate is not None else gate_decision
+            updated_step = last_step.model_copy(
+                update={
+                    "results": [resolved.result],
+                    "gate_decisions": [new_gate],
+                }
+            )
+            self._persist_step(updated_step)
+            updated_steps = [*steps[:-1], updated_step]
+            resumed_record = record.model_copy(update={"status": "running"})
+            self._state.save_run(resumed_record)
+            return await self._execute(resumed_record, updated_steps)
+        return await self._execute(record, steps)
+
+    @staticmethod
+    def _pending_approval(
+        record: RunRecord,
+        steps: list[StepRecord],
+    ) -> ApprovalRequest | None:
+        for step in reversed(steps):
+            for gate in reversed(step.gate_decisions):
+                if gate.approval is not None and gate.decision.value == "require_approval":
+                    return gate.approval
+        return None
+
+    @staticmethod
+    def _pending_approval_proposal(steps: list[StepRecord]) -> Proposal | None:
+        if not steps:
+            return None
+        last_step = steps[-1]
+        approval_ids = {
+            gate.proposal_id for gate in last_step.gate_decisions if gate.approval is not None
+        }
+        for proposal in reversed(last_step.proposals):
+            if proposal.id in approval_ids:
+                return proposal
+        return None
+
+    def _persist_step(self, step: StepRecord) -> None:
+        self._store.save_step(step)
+        if self._state is not self._store:
+            self._state.save_step(step)
+
+    def _restore(
+        self,
+        record: RunRecord,
+        steps: list[StepRecord],
+        branch: RouteBranch,
+        task_type: TaskType,
+    ) -> tuple[
+        _RunState,
+        list[Message],
+        set[tuple[str, str]],
+        int,
+        int,
+        Decimal,
+    ]:
+        state = _RunState(
+            run_id=record.run_id,
+            request_id=record.request_id,
+            actor_id=record.actor_id,
+            branch=branch,
+            task_type=task_type,
+        )
+        dynamic_messages: list[Message] = []
+        seen: set[tuple[str, str]] = set()
+        tokens_in = 0
+        tokens_out = 0
+        cost_usd = Decimal("0")
+        for step in steps:
+            dynamic_messages.append(
+                Message(
+                    role="assistant",
+                    content=ProposalBatch(proposals=step.proposals).model_dump_json(),
+                )
+            )
+            for result_item in step.results:
+                dynamic_messages.append(Message(role="tool", content=result_item.model_dump_json()))
+            tokens_in += step.tokens_in
+            tokens_out += step.tokens_out
+            cost_usd += step.cost_usd
+            for proposal in step.proposals:
+                key = (proposal.tool, json.dumps(proposal.args, sort_keys=True, default=str))
+                seen.add(key)
+                if proposal.tool in WRITE_TOOLS:
+                    state.write_proposals += 1
+                if proposal.tool == "ask_human":
+                    state.ask_human_calls += 1
+            for result_item in step.results:
+                if (
+                    result_item.ok is False
+                    and result_item.error is not None
+                    and result_item.error.code in RETRYABLE_ERROR_CODES
+                ):
+                    for proposal in step.proposals:
+                        if proposal.id == result_item.proposal_id:
+                            seen.discard(
+                                (
+                                    proposal.tool,
+                                    json.dumps(proposal.args, sort_keys=True, default=str),
+                                )
+                            )
+                if not result_item.ok or result_item.data is None:
+                    continue
+                if result_item.tool == "lookup_order":
+                    order_id = str(result_item.data.get("order_id", ""))
+                    if order_id:
+                        state.known_orders[order_id] = dict(result_item.data)
+                elif result_item.tool == "list_payments":
+                    order_id = str(result_item.data.get("order_id", ""))
+                    customer_id = str(state.known_orders.get(order_id, {}).get("customer_id", ""))
+                    payments = result_item.data.get("payments")
+                    if isinstance(payments, list):
+                        for payment in payments:
+                            if not isinstance(payment, dict):
+                                continue
+                            payment_id = str(payment.get("payment_id", ""))
+                            if not payment_id:
+                                continue
+                            state.known_payments[payment_id] = PaymentSnapshot(
+                                payment_id=payment_id,
+                                order_id=order_id,
+                                customer_id=customer_id,
+                                amount_cents=int(payment.get("amount_cents", 0)),
+                                refunded_cents=int(payment.get("refunded_cents", 0)),
+                            )
+                elif result_item.tool == "issue_refund":
+                    state.writes_executed += 1
+                    receipt = result_item.receipt or result_item.data or {}
+                    amount = receipt.get("amount_cents")
+                    if isinstance(amount, int):
+                        state.run_refunded_cents += amount
+        return state, dynamic_messages, seen, tokens_in, tokens_out, cost_usd
+
+    def _finish(
+        self,
+        record: RunRecord,
+        stop_reason: StopReason | None,
+        steps: list[StepRecord],
+        detail: str | None = None,
+        awaiting: ApprovalRequest | None = None,
+    ) -> RunResult:
+        if awaiting is not None:
+            status: Literal["awaiting_approval", "completed", "stopped"] = "awaiting_approval"
+            ended_at = None
+        elif stop_reason == StopReason.completed:
+            status = "completed"
+            ended_at = datetime.now(UTC)
+        else:
+            status = "stopped"
+            ended_at = datetime.now(UTC)
+        updated = record.model_copy(
+            update={
+                "status": status,
+                "stop_reason": stop_reason.value if stop_reason is not None else None,
+                "ended_at": ended_at,
+                "tokens_in": sum(step.tokens_in for step in steps),
+                "tokens_out": sum(step.tokens_out for step in steps),
+                "cost_usd": sum((step.cost_usd for step in steps), Decimal("0")),
+            }
+        )
+        self._state.save_run(updated)
+        return RunResult(
+            record.run_id,
+            record.request_id,
+            stop_reason,
+            steps,
+            detail,
+            awaiting,
+        )
+
+    async def _execute(self, record: RunRecord, steps: list[StepRecord]) -> RunResult:
+        run_id = record.run_id
+        branch, task_type = self._route_from_record(record)
+        goal = record.goal
         started = time.monotonic()
         prefix_messages = [
             Message(role="system", content=INSTRUCTIONS),
             Message(role="user", content=goal),
         ]
         prefix_hash = _hash_messages(prefix_messages)
-        dynamic_messages: list[Message] = []
-        seen: set[tuple[str, str]] = set()
-        steps: list[StepRecord] = []
-        state = _RunState(
-            run_id=run_id,
-            request_id=request_id,
-            actor_id=actor_id,
-            branch=branch,
-            task_type=task_type,
+        state, dynamic_messages, seen, tokens_in, tokens_out, cost_usd = self._restore(
+            record, steps, branch, task_type
         )
-        tokens_in = 0
-        tokens_out = 0
-        cost_usd = Decimal("0")
 
         try:
             while True:
@@ -266,7 +506,7 @@ class AgentLoop:
                     settings=self._settings,
                 )
                 if limit_reason is not None:
-                    return RunResult(run_id, request_id, limit_reason, steps)
+                    return self._finish(record, limit_reason, steps)
 
                 final_step = len(steps) == self._settings.max_steps - 1
                 tool_names = FINAL_STEP_TOOLS if final_step else tuple(_ARGS_MODELS)
@@ -280,9 +520,8 @@ class AgentLoop:
                 )
                 context_tokens = estimate_context_tokens(request)
                 if context_tokens >= self._settings.max_context_tokens:
-                    return RunResult(
-                        run_id,
-                        request_id,
+                    return self._finish(
+                        record,
                         StopReason.limit_tokens,
                         steps,
                         f"context tokens {context_tokens} reached "
@@ -363,20 +602,19 @@ class AgentLoop:
                     created_at=datetime.now(UTC),
                     gate_decisions=gate_decisions,
                 )
-                self._store.save_step(step)
+                self._persist_step(step)
                 steps.append(step)
 
                 if awaiting_approval is not None:
-                    return RunResult(
-                        run_id,
-                        request_id,
+                    return self._finish(
+                        record,
                         None,
                         steps,
                         "awaiting approval",
                         awaiting_approval,
                     )
                 if stop_reason is not None:
-                    return RunResult(run_id, request_id, stop_reason, steps, stop_detail)
+                    return self._finish(record, stop_reason, steps, stop_detail)
                 if not proposals:
                     dynamic_messages.append(
                         Message(
@@ -388,7 +626,7 @@ class AgentLoop:
                         )
                     )
         except Exception as exc:
-            return RunResult(run_id, request_id, StopReason.error, steps, str(exc))
+            return self._finish(record, StopReason.error, steps, str(exc))
 
     def _emit_gate(self, decision: GateDecision, step_no: int) -> None:
         if self._sink is None:

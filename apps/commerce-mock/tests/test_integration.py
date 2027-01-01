@@ -4,8 +4,9 @@ import sqlite3
 from pathlib import Path
 
 import httpx
+import pytest
 from ras_commerce_mock.app import create_app
-from ras_contracts import StopReason
+from ras_contracts import StopReason, TaskType
 from ras_runtime.approvals import FixedApprovalSource
 from ras_runtime.commerce import HTTPCommerceClient
 from ras_runtime.config import Settings
@@ -13,7 +14,12 @@ from ras_runtime.loop import AgentLoop
 from ras_runtime.model_client import ScriptedModelClient
 from ras_runtime.service import RequestService
 from ras_runtime.store import InMemoryStore
-from ras_state import InMemoryStateStore, derive_idempotency_key
+from ras_state import (
+    InMemoryStateStore,
+    LedgerRecord,
+    SQLiteStateStore,
+    derive_idempotency_key,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 SCENARIO = ROOT / "seed" / "scripted" / "featured_read_only.json"
@@ -192,3 +198,91 @@ async def test_timeout_then_retry_over_http(tmp_path: Path) -> None:
         ).fetchone()[0]
     assert refunds == [("pay_4471_b", 4000, "succeeded")]
     assert refunded == 4000
+
+
+class Crash(BaseException):
+    pass
+
+
+class CrashOnSuccessStore(SQLiteStateStore):
+    def __init__(self, db_path: str | Path) -> None:
+        super().__init__(db_path)
+        self.crash_next_success = True
+
+    def save_ledger(self, record: LedgerRecord) -> None:
+        if record.status == "succeeded" and self.crash_next_success:
+            self.crash_next_success = False
+            raise Crash()
+        super().save_ledger(record)
+
+
+async def test_crash_after_mock_apply_resume_replays_receipt_once(tmp_path: Path) -> None:
+    commerce_db = tmp_path / "commerce.db"
+    reliable_db = tmp_path / "reliable.db"
+    app = create_app(db_path=commerce_db)
+    store = CrashOnSuccessStore(reliable_db)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        commerce = HTTPCommerceClient("http://commerce-mock", client=client)
+        first_loop = AgentLoop(
+            ScriptedModelClient(ROOT / "seed" / "scripted" / "featured_refund.json"),
+            commerce,
+            store,
+            Settings(),
+            state=store,
+            approval_source=FixedApprovalSource("approved", "appr_001"),
+        )
+        with pytest.raises(Crash):
+            await first_loop.run(
+                "req_demo_0001", "cus_1042", GOAL, task_type=TaskType.refund_dispute
+            )
+
+        crashed_store = SQLiteStateStore(reliable_db)
+        run = crashed_store.get_run_by_request("req_demo_0001")
+        assert run is not None
+        assert run.status == "running"
+        assert len(crashed_store.steps_for(run.run_id)) == 2
+        ledger = crashed_store.ledger_entries()
+        assert len(ledger) == 1
+        assert ledger[0].status == "pending"
+        approvals = crashed_store.approvals_for_run(run.run_id)
+        assert len(approvals) == 1
+        assert approvals[0].status == "approved"
+        with sqlite3.connect(commerce_db) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM refunds").fetchone()[0] == 1
+            refunded = connection.execute(
+                "SELECT refunded_cents FROM payments WHERE payment_id = 'pay_4471_b'"
+            ).fetchone()[0]
+            assert refunded == 4000
+
+        resumed_store = SQLiteStateStore(reliable_db)
+        resumed_loop = AgentLoop(
+            ScriptedModelClient(ROOT / "seed" / "scripted" / "featured_refund.json", start_turn=2),
+            commerce,
+            resumed_store,
+            Settings(ledger_pending_ttl_seconds=0),
+            state=resumed_store,
+            approval_source=None,
+        )
+        result = await resumed_loop.run(
+            "req_demo_0001", "cus_1042", GOAL, task_type=TaskType.refund_dispute
+        )
+
+    assert result.stop_reason == StopReason.completed
+    assert len(result.steps) == 4
+    final_store = SQLiteStateStore(reliable_db)
+    final_run = final_store.get_run(result.run_id)
+    assert final_run is not None
+    assert final_run.status == "completed"
+    ledger = final_store.ledger_entries()
+    assert len(ledger) == 1
+    assert ledger[0].status == "succeeded"
+    assert ledger[0].response_json is not None
+    assert ledger[0].response_json["status"] == "succeeded"
+    with sqlite3.connect(commerce_db) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM refunds").fetchone()[0] == 1
+        refunded = connection.execute(
+            "SELECT refunded_cents FROM payments WHERE payment_id = 'pay_4471_b'"
+        ).fetchone()[0]
+        assert refunded == 4000

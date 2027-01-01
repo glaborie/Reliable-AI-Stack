@@ -5,17 +5,22 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, Literal, Protocol
 
 from ras_contracts import (
     ApprovalOutcome,
     ApprovalRequest,
     ContractModel,
+    GateDecision,
+    Proposal,
     ToolError,
+    ToolResult,
 )
 
 LedgerStatus = Literal["pending", "succeeded", "failed"]
 ApprovalStatus = Literal["pending", "approved", "denied", "expired"]
+RunStatus = Literal["running", "awaiting_approval", "completed", "stopped"]
 ApprovalAnswer = tuple[Literal["approved", "denied"], str | None]
 
 DEFAULT_APPROVERS = frozenset({"appr_001"})
@@ -75,6 +80,35 @@ class ApprovalRecord(ContractModel):
     decided_at: datetime | None = None
 
 
+class RunRecord(ContractModel):
+    run_id: str
+    request_id: str
+    actor_id: str
+    goal: str
+    route_json: dict[str, Any]
+    status: RunStatus
+    stop_reason: str | None = None
+    started_at: datetime
+    ended_at: datetime | None = None
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: Decimal = Decimal("0")
+
+
+class StepRecord(ContractModel):
+    run_id: str
+    step_no: int
+    ctx_hash: str
+    prefix_hash: str
+    proposals: list[Proposal]
+    results: list[ToolResult]
+    tokens_in: int
+    tokens_out: int
+    cost_usd: Decimal
+    created_at: datetime
+    gate_decisions: list[GateDecision] = []
+
+
 class StateStore(Protocol):
     def get_ledger(self, idempotency_key: str) -> LedgerRecord | None: ...
 
@@ -88,11 +122,25 @@ class StateStore(Protocol):
 
     def approvals_for_run(self, run_id: str) -> list[ApprovalRecord]: ...
 
+    def save_run(self, record: RunRecord) -> None: ...
+
+    def get_run(self, run_id: str) -> RunRecord | None: ...
+
+    def get_run_by_request(self, request_id: str) -> RunRecord | None: ...
+
+    def list_runs(self, status: str | None = None) -> list[RunRecord]: ...
+
+    def save_step(self, step: StepRecord) -> None: ...
+
+    def steps_for(self, run_id: str) -> list[StepRecord]: ...
+
 
 class InMemoryStateStore:
     def __init__(self) -> None:
         self._ledger: dict[str, LedgerRecord] = {}
         self._approvals: dict[str, ApprovalRecord] = {}
+        self._runs: dict[str, RunRecord] = {}
+        self._steps: dict[tuple[str, int], StepRecord] = {}
 
     def get_ledger(self, idempotency_key: str) -> LedgerRecord | None:
         return self._ledger.get(idempotency_key)
@@ -111,6 +159,31 @@ class InMemoryStateStore:
 
     def approvals_for_run(self, run_id: str) -> list[ApprovalRecord]:
         return [record for record in self._approvals.values() if record.run_id == run_id]
+
+    def save_run(self, record: RunRecord) -> None:
+        self._runs[record.run_id] = record
+
+    def get_run(self, run_id: str) -> RunRecord | None:
+        return self._runs.get(run_id)
+
+    def get_run_by_request(self, request_id: str) -> RunRecord | None:
+        for record in self._runs.values():
+            if record.request_id == request_id:
+                return record
+        return None
+
+    def list_runs(self, status: str | None = None) -> list[RunRecord]:
+        records = list(self._runs.values())
+        if status is not None:
+            return [record for record in records if record.status == status]
+        return records
+
+    def save_step(self, step: StepRecord) -> None:
+        self._steps[(step.run_id, step.step_no)] = step
+
+    def steps_for(self, run_id: str) -> list[StepRecord]:
+        steps = [step for (step_run_id, _), step in self._steps.items() if step_run_id == run_id]
+        return sorted(steps, key=lambda step: step.step_no)
 
 
 def derive_idempotency_key(request_id: str, payment_id: str, amount_cents: int) -> str:
