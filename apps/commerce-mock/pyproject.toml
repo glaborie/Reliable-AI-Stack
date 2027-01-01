@@ -1,0 +1,17 @@
+[project]
+name = "ras-commerce-mock"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "fastapi==0.170.9",
+    "httpx==0.29.0",
+    "pyyaml==6.0.5",
+    "uvicorn==0.58.0",
+]
+
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ras_commerce_mock"]
