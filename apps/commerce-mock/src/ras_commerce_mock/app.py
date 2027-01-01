@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
-import os
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
@@ -12,7 +11,7 @@ from typing import Any
 import yaml
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from ras_contracts import FaultBody, RefundBody
 
 _SCHEMA = """
 DROP TABLE IF EXISTS refunds;
@@ -56,17 +55,6 @@ CREATE TABLE policy (
 """
 
 
-class RefundBody(BaseModel):
-    amount_cents: int
-    reason: str | None = None
-
-
-class FaultBody(BaseModel):
-    endpoint: str
-    mode: str
-    count: int = 1
-
-
 def _repo_root() -> Path:
     for parent in [Path.cwd().resolve(), *Path.cwd().resolve().parents]:
         if (parent / "seed" / "commerce.yaml").exists():
@@ -82,8 +70,7 @@ def default_seed_path() -> Path:
 
 
 def default_db_path() -> Path:
-    # Defaults to a repo-local file so a clean clone can seed without container mounts.
-    return Path(os.environ.get("RAS_COMMERCE_DB", "data/commerce.db"))
+    return Path("/data/commerce.db")
 
 
 def _connect(db_path: str | Path) -> sqlite3.Connection:
@@ -334,6 +321,3 @@ def create_app(db_path: str | Path | None = None, seed_path: str | Path | None =
         return receipt
 
     return api
-
-
-app = create_app()

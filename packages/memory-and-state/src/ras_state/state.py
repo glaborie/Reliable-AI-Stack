@@ -23,9 +23,7 @@ LedgerStatus = Literal["pending", "succeeded", "failed"]
 ApprovalStatus = Literal["pending", "approved", "denied", "expired"]
 RunStatus = Literal["running", "awaiting_approval", "completed", "stopped"]
 MemoryKind = Literal["episodic", "semantic"]
-ApprovalAnswer = tuple[Literal["approved", "denied"], str | None]
-
-DEFAULT_APPROVERS = frozenset({"appr_001"})
+APPROVER_ROLE = "approver"
 
 
 class RefundRejected(Exception):
@@ -52,7 +50,7 @@ class ApprovalSource(Protocol):
         request: ApprovalRequest,
         *,
         actor_id: str,
-    ) -> ApprovalAnswer | None: ...
+    ) -> ApprovalOutcome | None: ...
 
 
 class LedgerRecord(ContractModel):
@@ -109,6 +107,7 @@ class StepRecord(ContractModel):
     cost_usd: Decimal
     created_at: datetime
     gate_decisions: list[GateDecision] = []
+    cache_read_tokens: int = 0
 
 
 class MemoryRecord(ContractModel):
@@ -120,6 +119,18 @@ class MemoryRecord(ContractModel):
     created_at: datetime
 
 
+class ActorRecord(ContractModel):
+    actor_id: str
+    role: str
+
+
+DEFAULT_ACTORS: tuple[ActorRecord, ...] = (
+    ActorRecord(actor_id="appr_001", role=APPROVER_ROLE),
+    ActorRecord(actor_id="cus_1042", role="customer"),
+    ActorRecord(actor_id="cus_2033", role="customer"),
+)
+
+
 def normalize_memory_content(content: str) -> str:
     return " ".join(content.split()).strip().casefold()
 
@@ -128,6 +139,47 @@ def make_memory_id(kind: MemoryKind, subject_id: str, content: str) -> str:
     normalized = normalize_memory_content(content)
     raw = f"{kind}|{subject_id}|{normalized}"
     return f"mem_{hashlib.sha256(raw.encode()).hexdigest()[:12]}"
+
+
+def validate_memory(kind: MemoryKind, content: str) -> str:
+    if kind not in ("semantic", "episodic"):
+        raise ValueError(f"unsupported memory kind: {kind}")
+    if not content.strip():
+        raise ValueError("memory content must not be empty")
+    return normalize_memory_content(content)
+
+
+def memory_matches(
+    record: MemoryRecord,
+    *,
+    kind: MemoryKind,
+    subject_id: str,
+    normalized_content: str,
+) -> bool:
+    return (
+        record.kind == kind
+        and record.subject_id == subject_id
+        and normalize_memory_content(record.content) == normalized_content
+    )
+
+
+def build_memory_record(
+    *,
+    kind: MemoryKind,
+    subject_id: str,
+    content: str,
+    provenance: str,
+    created_at: datetime | None = None,
+) -> MemoryRecord:
+    validate_memory(kind, content)
+    return MemoryRecord(
+        memory_id=make_memory_id(kind, subject_id, content),
+        kind=kind,
+        subject_id=subject_id,
+        content=content.strip(),
+        provenance=provenance,
+        created_at=created_at or datetime.now(UTC),
+    )
 
 
 class StateStore(Protocol):
@@ -169,6 +221,10 @@ class StateStore(Protocol):
 
     def all_memories(self) -> list[MemoryRecord]: ...
 
+    def save_actor(self, record: ActorRecord) -> None: ...
+
+    def get_actor(self, actor_id: str) -> ActorRecord | None: ...
+
 
 class InMemoryStateStore:
     def __init__(self) -> None:
@@ -177,6 +233,9 @@ class InMemoryStateStore:
         self._runs: dict[str, RunRecord] = {}
         self._steps: dict[tuple[str, int], StepRecord] = {}
         self._memories: dict[str, MemoryRecord] = {}
+        self._actors: dict[str, ActorRecord] = {
+            record.actor_id: record for record in DEFAULT_ACTORS
+        }
 
     def get_ledger(self, idempotency_key: str) -> LedgerRecord | None:
         return self._ledger.get(idempotency_key)
@@ -230,25 +289,21 @@ class InMemoryStateStore:
         provenance: str,
         created_at: datetime | None = None,
     ) -> MemoryRecord:
-        if kind not in ("semantic", "episodic"):
-            raise ValueError(f"unsupported memory kind: {kind}")
-        if not content.strip():
-            raise ValueError("memory content must not be empty")
-        normalized = normalize_memory_content(content)
+        normalized = validate_memory(kind, content)
         for existing in self._memories.values():
-            if (
-                existing.kind == kind
-                and existing.subject_id == subject_id
-                and normalize_memory_content(existing.content) == normalized
+            if memory_matches(
+                existing,
+                kind=kind,
+                subject_id=subject_id,
+                normalized_content=normalized,
             ):
                 return existing
-        record = MemoryRecord(
-            memory_id=make_memory_id(kind, subject_id, content),
+        record = build_memory_record(
             kind=kind,
             subject_id=subject_id,
-            content=content.strip(),
+            content=content,
             provenance=provenance,
-            created_at=created_at or datetime.now(UTC),
+            created_at=created_at,
         )
         self._memories[record.memory_id] = record
         return record
@@ -263,6 +318,12 @@ class InMemoryStateStore:
             self._memories.values(),
             key=lambda record: (record.created_at, record.memory_id),
         )
+
+    def save_actor(self, record: ActorRecord) -> None:
+        self._actors[record.actor_id] = record
+
+    def get_actor(self, actor_id: str) -> ActorRecord | None:
+        return self._actors.get(actor_id)
 
 
 def derive_idempotency_key(request_id: str, payment_id: str, amount_cents: int) -> str:
@@ -312,6 +373,18 @@ class LedgerExecutor:
         existing = self._store.get_ledger(key)
         if existing is not None:
             if existing.status == "succeeded":
+                if existing.payload_hash != payload_hash:
+                    return LedgerResult(
+                        ok=False,
+                        error=ToolError(
+                            code="idempotency_conflict",
+                            message=(
+                                "Idempotency key was already used for a different refund payload."
+                            ),
+                            try_next=("Use the original refund parameters or a new request_id."),
+                        ),
+                        ledger_status="succeeded",
+                    )
                 return LedgerResult(
                     ok=True,
                     receipt=existing.response_json,
@@ -405,10 +478,16 @@ class Approvals:
     def __init__(
         self,
         store: StateStore,
-        known_approvers: frozenset[str] = DEFAULT_APPROVERS,
+        known_approvers: frozenset[str] | None = None,
     ) -> None:
         self._store = store
         self._known_approvers = known_approvers
+
+    def _is_approver(self, approver_id: str) -> bool:
+        if self._known_approvers is not None:
+            return approver_id in self._known_approvers
+        actor = self._store.get_actor(approver_id)
+        return actor is not None and actor.role == APPROVER_ROLE
 
     def request(
         self,
@@ -432,6 +511,32 @@ class Approvals:
         self._store.save_approval(record)
         return record
 
+    def _record_outcome(
+        self,
+        record: ApprovalRecord | None,
+        *,
+        approval_id: str,
+        decision: Literal["approved", "denied", "expired"],
+        approver_id: str | None,
+        now: datetime,
+    ) -> ApprovalOutcome:
+        if record is not None:
+            self._store.save_approval(
+                record.model_copy(
+                    update={
+                        "status": decision,
+                        "approver_id": approver_id,
+                        "decided_at": now,
+                    }
+                )
+            )
+        return ApprovalOutcome(
+            approval_id=approval_id,
+            decision=decision,
+            approver_id=approver_id,
+            decided_at=now,
+        )
+
     def decide(
         self,
         approval_id: str,
@@ -443,70 +548,48 @@ class Approvals:
     ) -> ApprovalOutcome:
         record = self._store.get_approval(approval_id)
         if record is None:
-            return ApprovalOutcome(
+            return self._record_outcome(
+                None,
                 approval_id=approval_id,
                 decision="denied",
                 approver_id=approver_id,
-                decided_at=now,
+                now=now,
             )
         if record.status == "approved" and record.expires_at > now:
-            return ApprovalOutcome(
+            return self._record_outcome(
+                None,
                 approval_id=approval_id,
                 decision="approved",
                 approver_id=record.approver_id,
-                decided_at=now,
+                now=now,
             )
         if now >= record.expires_at:
-            self._store.save_approval(
-                record.model_copy(
-                    update={
-                        "status": "expired",
-                        "approver_id": approver_id,
-                        "decided_at": now,
-                    }
-                )
-            )
-            return ApprovalOutcome(
+            return self._record_outcome(
+                record,
                 approval_id=approval_id,
                 decision="expired",
                 approver_id=approver_id,
-                decided_at=now,
+                now=now,
             )
         if (
             decision == "denied"
             or approver_id is None
             or approver_id == actor_id
-            or approver_id not in self._known_approvers
+            or not self._is_approver(approver_id)
         ):
-            self._store.save_approval(
-                record.model_copy(
-                    update={
-                        "status": "denied",
-                        "approver_id": approver_id,
-                        "decided_at": now,
-                    }
-                )
-            )
-            return ApprovalOutcome(
+            return self._record_outcome(
+                record,
                 approval_id=approval_id,
                 decision="denied",
                 approver_id=approver_id,
-                decided_at=now,
+                now=now,
             )
-        self._store.save_approval(
-            record.model_copy(
-                update={
-                    "status": "approved",
-                    "approver_id": approver_id,
-                    "decided_at": now,
-                }
-            )
-        )
-        return ApprovalOutcome(
+        return self._record_outcome(
+            record,
             approval_id=approval_id,
             decision="approved",
             approver_id=approver_id,
-            decided_at=now,
+            now=now,
         )
 
     def approved_hashes(self, run_id: str, now: datetime) -> tuple[str, ...]:

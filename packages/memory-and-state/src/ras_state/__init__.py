@@ -1,7 +1,8 @@
 from .sqlite_store import SQLiteStateStore
 from .state import (
-    DEFAULT_APPROVERS,
-    ApprovalAnswer,
+    APPROVER_ROLE,
+    DEFAULT_ACTORS,
+    ActorRecord,
     ApprovalRecord,
     Approvals,
     ApprovalSource,
@@ -27,8 +28,9 @@ from .state import (
 )
 
 __all__ = [
-    "DEFAULT_APPROVERS",
-    "ApprovalAnswer",
+    "APPROVER_ROLE",
+    "DEFAULT_ACTORS",
+    "ActorRecord",
     "ApprovalRecord",
     "ApprovalSource",
     "ApprovalStatus",

@@ -13,7 +13,6 @@ from ras_runtime.config import Settings
 from ras_runtime.loop import AgentLoop
 from ras_runtime.model_client import ScriptedModelClient
 from ras_runtime.service import RequestService
-from ras_runtime.store import InMemoryStore
 from ras_state import (
     InMemoryStateStore,
     LedgerRecord,
@@ -28,7 +27,7 @@ GOAL = "I was charged twice for order 4471, please refund one of them"
 
 async def test_featured_read_only_run_over_http(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "commerce.db")
-    store = InMemoryStore()
+    store = InMemoryStateStore()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
     ) as client:
@@ -60,7 +59,7 @@ async def test_order_status_workflow_over_http(tmp_path: Path) -> None:
         service = RequestService(
             ScriptedModelClient(ROOT / "seed" / "scripted" / "empty.json"),
             commerce,
-            InMemoryStore(),
+            InMemoryStateStore(),
             Settings(),
         )
         outcome = await service.handle("req_status", "cus_1042", "Where is my order ord_4471?")
@@ -75,7 +74,7 @@ async def test_order_status_workflow_over_http(tmp_path: Path) -> None:
 
 async def test_read_investigation_over_http(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "commerce.db")
-    store = InMemoryStore()
+    store = InMemoryStateStore()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
     ) as client:
@@ -112,7 +111,7 @@ async def test_featured_approved_refund_over_http(tmp_path: Path) -> None:
         service = RequestService(
             ScriptedModelClient(ROOT / "seed" / "scripted" / "featured_refund.json"),
             HTTPCommerceClient("http://commerce-mock", client=client),
-            InMemoryStore(),
+            InMemoryStateStore(),
             Settings(),
             state=state,
             approval_source=FixedApprovalSource("approved", "appr_001"),
@@ -168,7 +167,7 @@ async def test_timeout_then_retry_over_http(tmp_path: Path) -> None:
         service = RequestService(
             ScriptedModelClient(ROOT / "seed" / "scripted" / "timeout_retry.json"),
             HTTPCommerceClient("http://commerce-mock", client=client),
-            InMemoryStore(),
+            InMemoryStateStore(),
             Settings(ledger_pending_ttl_seconds=0),
             state=state,
             approval_source=FixedApprovalSource("approved", "appr_001"),

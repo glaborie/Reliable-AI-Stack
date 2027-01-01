@@ -3,20 +3,23 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from .state import (
+    DEFAULT_ACTORS,
+    ActorRecord,
     ApprovalRecord,
     LedgerRecord,
     MemoryKind,
     MemoryRecord,
     RunRecord,
     StepRecord,
-    make_memory_id,
-    normalize_memory_content,
+    build_memory_record,
+    memory_matches,
+    validate_memory,
 )
 
 _SCHEMA = """
@@ -30,7 +33,8 @@ CREATE TABLE IF NOT EXISTS steps (
   run_id TEXT NOT NULL, step_no INTEGER NOT NULL, ctx_hash TEXT, prefix_hash TEXT,
   proposals_json TEXT, gate_json TEXT, results_json TEXT,
   tokens_in INTEGER DEFAULT 0, tokens_out INTEGER DEFAULT 0, cost_usd REAL DEFAULT 0,
-  created_at TEXT NOT NULL, PRIMARY KEY (run_id, step_no)
+  created_at TEXT NOT NULL, cache_read_tokens INTEGER DEFAULT 0,
+  PRIMARY KEY (run_id, step_no)
 );
 CREATE TABLE IF NOT EXISTS ledger (
   idempotency_key TEXT PRIMARY KEY,
@@ -51,6 +55,9 @@ CREATE TABLE IF NOT EXISTS memories (
   subject_id TEXT NOT NULL, content TEXT NOT NULL, provenance TEXT NOT NULL,
   created_at TEXT NOT NULL, UNIQUE(kind, subject_id, content)
 );
+CREATE TABLE IF NOT EXISTS actors (
+  actor_id TEXT PRIMARY KEY, role TEXT NOT NULL
+);
 """
 
 
@@ -60,6 +67,18 @@ class SQLiteStateStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection, connection:
             connection.executescript(_SCHEMA)
+            columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(steps)").fetchall()
+            }
+            if "cache_read_tokens" not in columns:
+                connection.execute(
+                    "ALTER TABLE steps ADD COLUMN cache_read_tokens INTEGER DEFAULT 0"
+                )
+            for actor in DEFAULT_ACTORS:
+                connection.execute(
+                    "INSERT OR IGNORE INTO actors (actor_id, role) VALUES (?, ?)",
+                    (actor.actor_id, actor.role),
+                )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._db_path)
@@ -203,13 +222,14 @@ class SQLiteStateStore:
         with closing(self._connect()) as connection, connection:
             connection.execute(
                 "INSERT INTO steps (run_id, step_no, ctx_hash, prefix_hash, proposals_json, "
-                "gate_json, results_json, tokens_in, tokens_out, cost_usd, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "gate_json, results_json, tokens_in, tokens_out, cost_usd, created_at, "
+                "cache_read_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(run_id, step_no) DO UPDATE SET ctx_hash=excluded.ctx_hash, "
                 "prefix_hash=excluded.prefix_hash, proposals_json=excluded.proposals_json, "
                 "gate_json=excluded.gate_json, results_json=excluded.results_json, "
                 "tokens_in=excluded.tokens_in, tokens_out=excluded.tokens_out, "
-                "cost_usd=excluded.cost_usd, created_at=excluded.created_at",
+                "cost_usd=excluded.cost_usd, created_at=excluded.created_at, "
+                "cache_read_tokens=excluded.cache_read_tokens",
                 (
                     step.run_id,
                     step.step_no,
@@ -231,6 +251,7 @@ class SQLiteStateStore:
                     step.tokens_out,
                     float(step.cost_usd),
                     step.created_at.isoformat(),
+                    step.cache_read_tokens,
                 ),
             )
 
@@ -250,11 +271,7 @@ class SQLiteStateStore:
         provenance: str,
         created_at: datetime | None = None,
     ) -> MemoryRecord:
-        if kind not in ("semantic", "episodic"):
-            raise ValueError(f"unsupported memory kind: {kind}")
-        if not content.strip():
-            raise ValueError("memory content must not be empty")
-        normalized = normalize_memory_content(content)
+        normalized = validate_memory(kind, content)
         with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 "SELECT * FROM memories WHERE kind = ? AND subject_id = ?",
@@ -262,15 +279,19 @@ class SQLiteStateStore:
             ).fetchall()
             for row in rows:
                 existing = _memory_from_row(row)
-                if normalize_memory_content(existing.content) == normalized:
+                if memory_matches(
+                    existing,
+                    kind=kind,
+                    subject_id=subject_id,
+                    normalized_content=normalized,
+                ):
                     return existing
-            record = MemoryRecord(
-                memory_id=make_memory_id(kind, subject_id, content),
+            record = build_memory_record(
                 kind=kind,
                 subject_id=subject_id,
-                content=content.strip(),
+                content=content,
                 provenance=provenance,
-                created_at=created_at or datetime.now(UTC),
+                created_at=created_at,
             )
             connection.execute(
                 "INSERT INTO memories (memory_id, kind, subject_id, content, provenance, "
@@ -301,6 +322,21 @@ class SQLiteStateStore:
                 "SELECT * FROM memories ORDER BY created_at, memory_id"
             ).fetchall()
         return [_memory_from_row(row) for row in rows]
+
+    def save_actor(self, record: ActorRecord) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "INSERT INTO actors (actor_id, role) VALUES (?, ?) "
+                "ON CONFLICT(actor_id) DO UPDATE SET role=excluded.role",
+                (record.actor_id, record.role),
+            )
+
+    def get_actor(self, actor_id: str) -> ActorRecord | None:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT actor_id, role FROM actors WHERE actor_id = ?", (actor_id,)
+            ).fetchone()
+        return _actor_from_row(row) if row is not None else None
 
 
 def _json(value: Any) -> str | None:
@@ -378,6 +414,7 @@ def _step_from_row(row: sqlite3.Row) -> StepRecord:
             "tokens_out": row["tokens_out"] or 0,
             "cost_usd": Decimal(str(row["cost_usd"] or 0)),
             "created_at": row["created_at"],
+            "cache_read_tokens": row["cache_read_tokens"] or 0,
         }
     )
 
@@ -391,5 +428,14 @@ def _memory_from_row(row: sqlite3.Row) -> MemoryRecord:
             "content": row["content"],
             "provenance": row["provenance"],
             "created_at": row["created_at"],
+        }
+    )
+
+
+def _actor_from_row(row: sqlite3.Row) -> ActorRecord:
+    return ActorRecord.model_validate(
+        {
+            "actor_id": row["actor_id"],
+            "role": row["role"],
         }
     )

@@ -79,13 +79,27 @@ class ApprovalRequest(ContractModel):
     expires_at: datetime
 
 
+GateCheck = Literal["schema", "task_scope", "actor", "limits"]
+
+
 class GateDecision(ContractModel):
     proposal_id: str
     decision: GateDecisionType
-    check: Literal["schema", "task_scope", "actor", "limits"]
+    check: GateCheck
     reason: str
     instructional: str | None = None
     approval: ApprovalRequest | None = None
+
+
+class RefundBody(ContractModel):
+    amount_cents: int
+    reason: str | None = None
+
+
+class FaultBody(ContractModel):
+    endpoint: str
+    mode: str
+    count: int = 1
 
 
 class ApprovalOutcome(ContractModel):

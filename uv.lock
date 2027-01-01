@@ -349,6 +349,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
     { name = "pyyaml" },
+    { name = "ras-contracts" },
     { name = "uvicorn" },
 ]
 
@@ -357,6 +358,7 @@ requires-dist = [
     { name = "fastapi", specifier = "==0.170.9" },
     { name = "httpx", specifier = "==0.29.0" },
     { name = "pyyaml", specifier = "==6.0.5" },
+    { name = "ras-contracts", editable = "packages/contracts" },
     { name = "uvicorn", specifier = "==0.58.0" },
 ]
 

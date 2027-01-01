@@ -1,18 +1,19 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
-from ras_commerce_mock.app import default_db_path, default_seed_path, seed_database
+from ras_commerce_mock.app import default_seed_path, seed_database
+from ras_runtime.config import Settings
 from ras_state import SQLiteStateStore, seed_memories
 
 
 def main() -> None:
-    db_path = default_db_path()
+    settings = Settings.from_env()
+    db_path = Path(settings.commerce_db)
     seed_path = default_seed_path()
     seed_database(db_path, seed_path)
     memories_path = seed_path.parent / "memories.json"
-    runtime_db = Path(os.environ.get("RAS_DB_PATH", "data/reliable.db"))
+    runtime_db = Path(settings.db_path)
     store = SQLiteStateStore(runtime_db)
     memories = seed_memories(store, memories_path)
     print(f"seeded {db_path} from {seed_path}")
