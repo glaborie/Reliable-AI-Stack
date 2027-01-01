@@ -73,7 +73,7 @@ async def _run_featured() -> int:
     async with StdioMCPClient() as mcp:
         service = RequestService(
             ScriptedModelClient(scenario),
-            HTTPCommerceClient(settings.commerce_url),
+            HTTPCommerceClient(settings.commerce_url, api_key=settings.commerce_api_key),
             state,
             settings,
             state=state,
