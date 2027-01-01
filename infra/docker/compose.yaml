@@ -1,0 +1,59 @@
+services:
+  commerce-mock:
+    build:
+      context: ../..
+      dockerfile: infra/docker/commerce-mock.Dockerfile
+    ports:
+      - "${COMPOSE_COMMERCE_PORT:-8001}:8001"
+    environment:
+      RAS_COMMERCE_DB: /data/commerce.db
+    volumes:
+      - commerce-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')",
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  agent-runtime:
+    build:
+      context: ../..
+      dockerfile: infra/docker/agent-runtime.Dockerfile
+    depends_on:
+      commerce-mock:
+        condition: service_healthy
+    environment:
+      RAS_MODE: scripted
+      RAS_DB_PATH: /data/reliable.db
+      RAS_TRACE_DIR: /data/traces
+      RAS_COMMERCE_URL: http://commerce-mock:8001
+      RAS_COMMERCE_DB: /tmp/seed-commerce.db
+    volumes:
+      - runtime-data:/data
+
+  evals:
+    build:
+      context: ../..
+      dockerfile: infra/docker/evals.Dockerfile
+    depends_on:
+      commerce-mock:
+        condition: service_healthy
+    environment:
+      RAS_MODE: scripted
+      RAS_DB_PATH: /data/reliable.db
+      RAS_TRACE_DIR: /data/traces
+      RAS_COMMERCE_URL: http://commerce-mock:8001
+      RAS_COMMERCE_DB: /tmp/seed-commerce.db
+    volumes:
+      - evals-data:/data
+
+volumes:
+  commerce-data:
+  runtime-data:
+  evals-data:

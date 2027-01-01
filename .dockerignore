@@ -1,0 +1,12 @@
+.git
+.venv
+.env
+data
+traces
+trace.html
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+.mypy_cache
+dist

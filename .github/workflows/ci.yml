@@ -31,3 +31,22 @@ jobs:
         run: just test
       - name: Scripted evals
         run: just evals
+      - name: Compose smoke test
+        env:
+          COMPOSE_COMMERCE_PORT: "28081"
+        run: |
+          docker compose -f infra/docker/compose.yaml up -d --build
+          for i in $(seq 1 90); do
+            if curl -sf "http://127.0.0.1:${COMPOSE_COMMERCE_PORT}/health" >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -sf "http://127.0.0.1:${COMPOSE_COMMERCE_PORT}/health" | grep -q ok
+          curl -sf "http://127.0.0.1:${COMPOSE_COMMERCE_PORT}/orders/ord_4471" | grep -q cus_1042
+          curl -sf "http://127.0.0.1:${COMPOSE_COMMERCE_PORT}/orders/ord_4471/payments" | grep -q pay_4471_a
+          curl -sf "http://127.0.0.1:${COMPOSE_COMMERCE_PORT}/orders/ord_4471/payments" | grep -q pay_4471_b
+          curl -sf "http://127.0.0.1:${COMPOSE_COMMERCE_PORT}/policy" | grep -q v3
+          just demo | tee /tmp/demo.out
+          grep -q "Stop:" /tmp/demo.out
+          grep -q "Turn 1:" /tmp/demo.out
+          docker compose -f infra/docker/compose.yaml ps
+          docker compose -f infra/docker/compose.yaml down -v

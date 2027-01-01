@@ -17,6 +17,15 @@ trace-view run_id:
 evals *args:
     uv run --project "{{justfile_directory()}}" ras-eval {{args}}
 
+up:
+    docker compose -f infra/docker/compose.yaml up -d --build
+
+down:
+    docker compose -f infra/docker/compose.yaml down -v
+
+demo:
+    uv run --project "{{justfile_directory()}}" python scripts/demo.py
+
 test:
     uv run pytest
 
