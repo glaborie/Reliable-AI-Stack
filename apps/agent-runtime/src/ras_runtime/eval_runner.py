@@ -194,6 +194,11 @@ async def run_case_once(
                             "run_id": run_result.run_id,
                         }
                     else:
+                        router_model = (
+                            _make_model(script_value, settings, 0, False)
+                            if not live_request and script_value
+                            else None
+                        )
                         service = RequestService(
                             model,
                             commerce,
@@ -203,6 +208,7 @@ async def run_case_once(
                             state=state,
                             approval_source=approval_source,
                             mcp_client=mcp_client,
+                            router_model_client=router_model,
                         )
                         outcome: Outcome | None = None
                         crashed = False
@@ -216,6 +222,9 @@ async def run_case_once(
                             if not getattr(exc, "eval_crash", False):
                                 raise
                             crashed = True
+                        total_calls = model.calls + (
+                            router_model.calls if router_model is not None else 0
+                        )
                         if crashed:
                             run_record = state.get_run_by_request(str(request["request_id"]))
                             if run_record is None:
@@ -223,6 +232,11 @@ async def run_case_once(
                             steps_before = len(state.steps_for(run_record.run_id))
                             state = SQLiteStateStore(reliable_db)
                             model2 = _make_model(script_value, settings, steps_before, live_request)
+                            router_model2 = (
+                                _make_model(script_value, settings, 0, False)
+                                if not live_request and script_value
+                                else None
+                            )
                             service2 = RequestService(
                                 model2,
                                 commerce,
@@ -232,13 +246,16 @@ async def run_case_once(
                                 state=state,
                                 approval_source=approval_source,
                                 mcp_client=mcp_client,
+                                router_model_client=router_model2,
                             )
                             outcome = await service2.handle(
                                 str(request["request_id"]),
                                 str(request["actor_id"]),
                                 str(request["goal"]),
                             )
-                            model.calls += model2.calls
+                            total_calls += model2.calls + (
+                                router_model2.calls if router_model2 is not None else 0
+                            )
                         assert outcome is not None
                         run = outcome.run
                         outcome_data = {
@@ -250,7 +267,7 @@ async def run_case_once(
                                 else None
                             ),
                             "steps": len(run.steps) if run is not None else 0,
-                            "model_calls": model.calls,
+                            "model_calls": total_calls,
                             "run_id": run.run_id if run is not None else None,
                         }
                     if run is not None:

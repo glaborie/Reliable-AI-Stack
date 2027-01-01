@@ -38,7 +38,12 @@ async def run_demo() -> None:
             commerce = HTTPCommerceClient("http://commerce-mock", client=client)
             for request_id, goal, scenario in REQUESTS:
                 model = CountingModelClient(ScriptedModelClient(scenario))
-                service = RequestService(model, commerce, InMemoryStateStore(), Settings())
+                service = RequestService(
+                    model,
+                    commerce,
+                    InMemoryStateStore(),
+                    Settings(trace_dir=str(Path(tmp) / "traces")),
+                )
                 outcome = await service.handle(request_id, "cus_1042", goal)
                 answer = f" answer={outcome.answer!r}" if outcome.answer else ""
                 stop_label = (
