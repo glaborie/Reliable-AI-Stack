@@ -8,29 +8,47 @@ No API key is required to run the demo: Scripted mode is the default and exercis
 
 ```mermaid
 flowchart LR
-  CLI["ras CLI / just demo"] --> Router["Front-door Router"]
-  Router -->|rule or small-model classify| Branch{"direct_answer | fixed_workflow | human | agent"}
+  CLI["ras CLI / just demo"] --> Auth["Auth principals\nsigned tokens · API keys · four-eyes"]
+  CLI --> Budget["Persistent budgets\nactor · tenant · global daily/monthly"]
+  CLI --> Guard["Guardrails + DLP\ninput · tool-output · output"]
+  Auth --> Cache["Semantic cache\nsafe direct_answer / fixed_workflow only"]
+  Budget --> Cache
+  Guard --> Cache
+  Cache --> Router["Front-door Router\nrules → semantic prototypes → small model"]
+  Router --> Branch{"direct_answer | fixed_workflow | human | agent"}
   Branch --> Loop["Agent Loop · bounded propose → gate → execute"]
   Loop --> Context["Structured Context Builder\ntrusted prefix + facts + action log + recent turns"]
-  Loop --> Gate["Policy Gate\ndeterministic, memory-blind"]
-  Gate -->|allow / require approval| Approval["Approvals · four-eyes + TTL"]
+  Loop --> Gate["Policy Gate\ndeterministic, memory-blind · scoped credentials"]
+  Gate -->|allow / require approval| Approval["Approvals · four-eyes + TTL + per-run hashes"]
   Gate --> Ledger["Ledger\ncode-derived idempotency keys"]
-  Loop --> Tools["Read tools + External MCP tool"]
+  Loop --> Tools["Read/write tools + External MCP tool"]
   Tools --> MCP["MCP fixture server\nstdio · get_shipping_status"]
-  Tools --> Commerce["commerce-mock · :8001"]
+  Tools --> Commerce["commerce-mock · :8001\noptional API-key auth"]
   Ledger --> Commerce
   Commerce --> Seed["SQLite seed · orders / payments / refunds / policy / faults"]
-  Loop --> Store["SQLite state · runs / steps / ledger / approvals / memories"]
-  Loop --> Trace["Trace JSONL → static HTML viewer"]
+  Loop --> Store["SQLite state · runs / steps / ledger / approvals / memories / actors / budgets"]
+  Loop --> Trace["Trace JSONL → validator / viewer / summarizer"]
+  Loop --> Obs["MetricsRegistry · SpanRecorder JSONL · JSON logs"]
   Evals["ras-eval · 28 cases · pass^k"] --> Loop
   Evals --> Grades["Outcome · Path · Budget graders"]
 ```
 
 Three containers from one uv workspace:
 
-- `agent-runtime` — router, loop (`loop.py` + `resume.py`), context, gate, ledger, tracing, CLI `ras`; tool specs/executors live in `ras_tools`.
-- `commerce-mock` — seeded HTTP service on `:8001` with idempotent refunds and fault injection.
-- `evals` — trace writer, graders, pass^k eval runner, static viewer generator.
+- `agent-runtime` — auth, budgets, router + semantic cache, loop (`loop.py` + `resume.py` + `tracing.py`), context, gate, guardrails/DLP, observability, ledger, CLI `ras`; tool specs/executors live in `ras_tools`.
+- `commerce-mock` — seeded HTTP service on `:8001` with idempotent refunds, fault injection, and optional API-key auth.
+- `evals` — trace writer/validator, graders, pass^k eval runner, static viewer generator.
+
+## Feature overview
+
+- **Routing & caching:** deterministic rules → deterministic `HashEmbedder` semantic prototypes (`method="semantic"`) → small-model classify; semantic cache only for safe read-only branches, scoped by actor + tenant + policy version with TTL/LRU or SQLite.
+- **Budgets:** optional per-actor, per-tenant, and global daily/monthly cost/token/request budgets persisted in SQLite; over-limit requests stop with `budget_exceeded` before any model call.
+- **Auth:** signed bearer tokens (`ras auth issue-token`) with roles/scopes, API keys, four-eyes approver tokens, and signed scoped credential tokens; default auth is off for the scripted demo.
+- **Safety:** deterministic Policy Gate on every proposal, plus opt-in guardrails (prompt-injection/secret detection, banned topics/phrases, citations, length) and DLP (PII/secrets detection and `[REDACTED]` redaction) across input, tool output, output, traces, and logs.
+- **Observability:** in-process counters/gauges/histograms with Prometheus exposition, OpenTelemetry-shaped JSONL spans, structured JSON logs, trace summarizer, `ras metrics`, and `ras health`.
+- **Reliability:** idempotent ledger, crash resume (`ras resume --all`), four-eyes approvals with per-run action hashes, honest scripted/live/replay model modes, and 28 deterministic scripted eval cases with `pass^k`.
+
+See `docs/features.md` for a compact reference; the normative details are in `docs/spec.md`.
 
 ## Failure to box map
 
@@ -43,8 +61,11 @@ Three containers from one uv workspace:
 | Endless loop | Hard step/token/time/cost/stuck limits in code | `ras_runtime/loop.py` |
 | Risky action executed unchecked | Deterministic Policy Gate + approval with four-eyes/TTL | `ras_runtime/gate.py`, `ras_state.Approvals` |
 | Prompt injection from a document or tool | Proposals-only model; gate never reads inputs; external MCP text kept as data | `ras_runtime/context.py`, `live_clients` / MCP |
-| Nobody can explain what happened | JSONL trace + static viewer + outcome/path/pass^k evals | `ras_evals/tracing.py`, `viewer.py`, `graders.py` |
-| Slow and expensive | Scripted default, routing, context cuts, model tiering, live pricing | `ras_runtime/router.py`, `config/pricing.json` |
+| Nobody can explain what happened | JSONL trace + validator/viewer + metrics/spans/JSON logs + outcome/path/pass^k evals | `ras_evals/tracing.py`, `viewer.py`, `graders.py`, `ras_runtime/observability.py` |
+| Slow and expensive | Scripted default, rules/semantic routing, semantic cache, context cuts, model tiering, live pricing | `ras_runtime/router.py`, `semantic.py`, `config/pricing.json` |
+| Runaway spend across requests | Persistent actor/tenant/global daily and monthly budgets | `ras_runtime/budget.py` |
+| Unauthenticated caller or self-approval | Signed tokens, API keys, actor/approver roles, four-eyes | `ras_runtime/auth.py`, `ras_state` actors |
+| Secret or prompt leakage | Guardrails + DLP redaction at input/tool/output/trace/log boundaries | `ras_runtime/guardrails.py`, `dlp.py` |
 
 ## Quickstart (clean clone, no API key, no `.env`)
 
@@ -73,7 +94,13 @@ just demo-route    # one request per route branch
 just trace-view <run_id>   # writes trace.html from RAS_TRACE_DIR/<run_id>.jsonl
 ras trace <run_id>         # prints the trace JSONL
 ras-eval --case 'double_*' --json report.json
+ras health [--json] [--check-commerce]
+ras metrics [--trace <file> | --trace-dir <dir>] [--format prometheus|json]
+ras budget [--actor cus_1042] [--tenant default] [--json]
+ras auth issue-token --subject cus_1042 --role customer --scopes orders:read,payments:read
 ```
+
+`scripts/demo.py --commerce-port 9001` overrides the host port used by the compose demo health check.
 
 ## Scripted eval scorecard
 
@@ -123,9 +150,22 @@ ras run --request-id req_demo_0001 --actor cus_1042 --goal "I was charged twice 
 
 Copy `.env.example` (or `infra/docker/.env.example`) and adjust. Every `RAS_` variable is documented there with safe defaults and no secrets. Key limits: `RAS_MAX_STEPS=12`, `RAS_MAX_TOKENS=20000`, `RAS_MAX_CONTEXT_TOKENS=6000`, `RAS_MAX_WALL_SECONDS=60`, `RAS_MAX_COST_USD=0.10`, `RAS_APPROVAL_THRESHOLD_CENTS=2500`, `RAS_MAX_REFUND_CENTS=10000`, `RAS_WRITES_PER_RUN=1`, `RAS_WRITE_RATE_LIMIT_PER_MIN=5`, `RAS_WRITES_DISABLED=false`.
 
+Feature defaults:
+
+| Area | Key variables (defaults) |
+|---|---|
+| Semantic routing/cache | `RAS_SEMANTIC_ROUTING=true`, `RAS_SEMANTIC_CACHE=true`, `RAS_SEMANTIC_CACHE_THRESHOLD=0.85`, `RAS_SEMANTIC_CACHE_TTL_SECONDS=300`, `RAS_SEMANTIC_CACHE_MAX_ENTRIES=128`, `RAS_SEMANTIC_CACHE_DB=` (in-memory) |
+| Budgets | `RAS_TENANT_ID=default`; all `RAS_BUDGET_{ACTOR,TENANT,GLOBAL}_{DAILY,MONTHLY}_{COST_USD,TOKENS,REQUESTS}` empty = disabled |
+| Auth | `RAS_AUTH_REQUIRED=false`, `RAS_AUTH_SECRET=`, `RAS_AUTH_TOKEN=`, `RAS_AUTH_TOKEN_TTL_SECONDS=300`, `RAS_API_KEYS=`, `RAS_COMMERCE_API_KEY=` |
+| Guardrails / DLP | `RAS_GUARDRAILS_ENABLED=false`, `RAS_DLP_ENABLED=false` |
+| Observability | `RAS_METRICS_ENABLED=false`, `RAS_LOG_JSON=false`, `RAS_LOG_LEVEL=INFO` |
+
+Auth is off by default for the scripted demo; enable it with `RAS_AUTH_REQUIRED=true`, `RAS_AUTH_SECRET=...`, and `ras auth issue-token` / `--auth-token` / `--approver-token`. Guardrails, DLP, metrics, and JSON logs are also opt-in. See `docs/spec.md` §16 for the complete table.
+
 ## Documentation
 
 - [Technical specification](docs/spec.md)
+- [Feature reference](docs/features.md)
 - [Glossary](GLOSSARY.md)
 - [Architecture decisions](docs/adr/)
 - [90-second demo script](docs/demo-script.md)
