@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 import logging
@@ -581,44 +580,19 @@ def test_build_model_client_modes_and_missing_live_config(tmp_path: Path) -> Non
         }
     }
     assert compute_cost_usd("m", 1_000_000, 1_000_000, 500_000, pricing) == Decimal("5.5")
-    assert compute_cost_usd("m", 1_000_000, 0, 0, {"m": {"input": 2, "output": 4}}) == Decimal(
-        "0"
-    )
+    assert compute_cost_usd("m", 1_000_000, 0, 0, {"m": {"input": 2, "output": 4}}) == Decimal("0")
 
 
 def test_ras_eval_live_flag_uses_live_client_factory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
-    recording = tmp_path / "live-recording.jsonl"
-    handler, _ = _featured_live_handler()
+    factory_calls: list[Settings] = []
 
-    async def record() -> StopReason | None:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-            live = LiveModelClient(
-                "http://live.test/v1",
-                "key",
-                client=http_client,
-                pricing={},
-                record_path=recording,
-            )
-            state = InMemoryStateStore()
-            service = RequestService(
-                live,
-                FakeCommerce(),
-                state,
-                Settings(trace_dir=str(tmp_path / "live-record-traces")),
-                state=state,
-                approval_source=FixedApprovalSource("approved", "appr_001"),
-            )
-            outcome = await service.handle("req_eval_double_001", "cus_1042", GOAL)
-            return outcome.stop_reason
+    def live_factory(settings: Settings) -> ScriptedModelClient:
+        factory_calls.append(settings)
+        return ScriptedModelClient(SCRIPTED / "featured_refund.json")
 
-    assert asyncio.run(record()) == StopReason.completed
-    monkeypatch.setattr(
-        eval_runner_module,
-        "build_live_model_client",
-        lambda settings: ReplayModelClient(recording),
-    )
+    monkeypatch.setattr(eval_runner_module, "build_live_model_client", live_factory)
     json_out = tmp_path / "live-report.json"
     monkeypatch.setattr(
         sys,
@@ -638,6 +612,7 @@ def test_ras_eval_live_flag_uses_live_client_factory(
     )
     eval_main()
     captured = capsys.readouterr()
+    assert factory_calls, "ras-eval --live must build the model via build_live_model_client"
     assert "pass^1=1.000" in captured.out
     report = json.loads(json_out.read_text())
     assert report["summary"]["cases"] == 1
