@@ -410,3 +410,81 @@ async def test_fault_middleware_works_on_any_endpoint_and_reseed_resets(
     assert reseed.status_code == 200
     assert second.status_code == 200
     assert refund.status_code == 200
+
+async def test_restart_preserves_refunds_and_reseed_resets(tmp_path: Path) -> None:
+    db = tmp_path / "commerce.db"
+    body = {"amount_cents": 4000, "reason": "duplicate charge"}
+    headers = {"Idempotency-Key": "key_restart"}
+    app1 = create_app(db_path=db)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app1), base_url="http://commerce-mock"
+    ) as client:
+        first = await client.post("/payments/pay_4471_b/refunds", json=body, headers=headers)
+
+    app2 = create_app(db_path=db)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app2), base_url="http://commerce-mock"
+    ) as client:
+        replay = await client.post("/payments/pay_4471_b/refunds", json=body, headers=headers)
+        conflict = await client.post(
+            "/payments/pay_4471_b/refunds",
+            json=body,
+            headers={"Idempotency-Key": "key_restart_other"},
+        )
+        payments = await client.get("/orders/ord_4471/payments")
+        reseed = await client.post("/_reseed")
+        reset_payments = await client.get("/orders/ord_4471/payments")
+
+    assert first.status_code == 200
+    assert replay.status_code == 200
+    assert replay.json() == first.json()
+    assert conflict.status_code == 409
+    by_id = {row["payment_id"]: row for row in payments.json()["payments"]}
+    assert by_id["pay_4471_b"]["refunded_cents"] == 4000
+    assert reseed.status_code == 200
+    reset_by_id = {row["payment_id"]: row for row in reset_payments.json()["payments"]}
+    assert reset_by_id["pay_4471_b"]["refunded_cents"] == 0
+
+
+async def test_concurrent_refunds_with_different_keys_cannot_over_refund(tmp_path: Path) -> None:
+    import asyncio
+    import threading
+
+    db = tmp_path / "commerce.db"
+    app = create_app(db_path=db)
+    barrier = threading.Barrier(2)
+    statuses: list[int] = []
+
+    def refund(key: str) -> None:
+        async def run() -> int:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+            ) as client:
+                barrier.wait()
+                response = await client.post(
+                    "/payments/pay_4472_a/refunds",
+                    json={"amount_cents": 4000},
+                    headers={"Idempotency-Key": key},
+                )
+                return response.status_code
+
+        statuses.append(asyncio.run(run()))
+
+    threads = [
+        threading.Thread(target=refund, args=("key_concurrent_a",)),
+        threading.Thread(target=refund, args=("key_concurrent_b",)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(statuses) == [200, 409]
+    with sqlite3.connect(db) as connection:
+        refunded = connection.execute(
+            "SELECT refunded_cents FROM payments WHERE payment_id = 'pay_4472_a'"
+        ).fetchone()[0]
+        refund_count = connection.execute("SELECT COUNT(*) FROM refunds").fetchone()[0]
+    assert refunded == 4000
+    assert refund_count == 1
+

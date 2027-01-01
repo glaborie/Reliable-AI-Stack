@@ -374,15 +374,15 @@ class RequestService:
             return redaction.redacted, None
         return answer, None
 
-    def _cache_scope(self, actor_id: str) -> tuple[str, ...]:
-        return (actor_id, self._settings.tenant_id)
+    def _cache_scope(self, actor_id: str, goal: str) -> tuple[str, ...]:
+        return (actor_id, self._settings.tenant_id, extract_order_id(goal) or "no_order")
 
     def _cache_lookup(self, goal: str, actor_id: str) -> dict[str, Any] | None:
         if self._cache is None:
             return None
         value = self._cache.get(
             goal,
-            self._cache_scope(actor_id),
+            self._cache_scope(actor_id, goal),
             policy_version=self._policy.policy_version,
         )
         hit = value is not None
@@ -411,7 +411,7 @@ class RequestService:
         }
         self._cache.put(
             goal,
-            self._cache_scope(actor_id),
+            self._cache_scope(actor_id, goal),
             value,
             policy_version=self._policy.policy_version,
         )

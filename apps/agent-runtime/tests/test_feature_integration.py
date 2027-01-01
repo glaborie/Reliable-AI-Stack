@@ -339,6 +339,56 @@ async def test_semantic_cache_hit_skips_model_and_cross_actor_misses(tmp_path: P
     assert model.calls == 2
 
 
+class TwoOrderCommerce(FakeCommerce):
+    async def lookup_order(self, order_id: str) -> dict[str, Any]:
+        self.order_calls.append(order_id)
+        if order_id not in {"ord_4471", "ord_4472"}:
+            raise OrderNotFound(f"No order `{order_id}`.")
+        status = "paid" if order_id == "ord_4471" else "shipped"
+        return {**ORDER, "order_id": order_id, "status": status}
+
+    async def get_shipping_status(self, order_id: str) -> dict[str, Any]:
+        self.shipping_calls.append(order_id)
+        if order_id not in {"ord_4471", "ord_4472"}:
+            raise OrderNotFound(f"No order `{order_id}`.")
+        if order_id == "ord_4471":
+            return SHIPPING
+        return {**SHIPPING, "order_id": "ord_4472", "carrier": "FedEx", "status": "delivered"}
+
+
+async def test_semantic_cache_isolates_orders(tmp_path: Path) -> None:
+    commerce = TwoOrderCommerce()
+    service = _service(
+        tmp_path,
+        commerce=commerce,
+        settings=Settings(trace_dir=str(tmp_path / "traces")),
+    )
+    first = await service.handle(
+        "req_order_1", "cus_1042", "what is the status of order ord_4471?"
+    )
+    second = await service.handle(
+        "req_order_2", "cus_1042", "what is the status of order ord_4472?"
+    )
+    assert first.answer is not None
+    assert second.answer is not None
+    assert "Order ord_4471 is paid" in first.answer
+    assert "Order ord_4472 is shipped" in second.answer
+    assert "ord_4471" not in second.answer
+    assert commerce.order_calls == ["ord_4471", "ord_4472"]
+
+    receipt_first = await service.handle(
+        "req_receipt_1", "cus_1042", "Please resend my receipt for ord_4471"
+    )
+    receipt_second = await service.handle(
+        "req_receipt_2", "cus_1042", "Please resend my receipt for ord_4472"
+    )
+    assert receipt_first.answer is not None
+    assert receipt_second.answer is not None
+    assert "Order ord_4471 is currently paid." in receipt_first.answer
+    assert "Order ord_4472 is currently shipped." in receipt_second.answer
+    assert commerce.order_calls == ["ord_4471", "ord_4472", "ord_4471", "ord_4472"]
+
+
 async def test_semantic_cache_disabled_runs_model_every_time(tmp_path: Path) -> None:
     model = StaticModelClient()
     settings = Settings(

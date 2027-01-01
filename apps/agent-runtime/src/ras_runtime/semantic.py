@@ -405,7 +405,7 @@ class SQLiteSemanticCache:
         ttl_seconds: float = 300.0,
         similarity_threshold: float = 0.85,
         embedder: Embedder | None = None,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         if max_entries <= 0:
             raise ValueError("max_entries must be positive")
