@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
+
+logger = logging.getLogger(__name__)
+MAX_RECENT_TURNS = 3
 
 EVENT_REQUIRED_FIELDS: dict[str, frozenset[str]] = {
     "run_started": frozenset({"request_id", "actor_id", "goal", "mode", "route"}),
@@ -12,6 +16,7 @@ EVENT_REQUIRED_FIELDS: dict[str, frozenset[str]] = {
         {"branch", "task_type", "method", "rule_id", "confidence", "latency_ms"}
     ),
     "step_started": frozenset({"step", "ctx_hash", "prefix_hash", "context_tokens"}),
+    "context_built": frozenset({"step", "recent_turns"}),
     "model_proposed": frozenset({"step", "model", "proposals", "text", "usage"}),
     "gate_decided": frozenset({"step", "proposal_id", "decision", "check", "reason"}),
     "approval_requested": frozenset({"approval_id", "action_hash", "display", "expires_at"}),
@@ -63,6 +68,7 @@ class TraceWriter:
             self.trace_dir.mkdir(parents=True, exist_ok=True)
             self._fp = self.path.open("a", encoding="utf-8")
         except OSError:
+            logger.exception("failed to open canonical trace at %s", self.path)
             self._fp = None
 
     @property
@@ -70,14 +76,17 @@ class TraceWriter:
         return self._fp is not None
 
     def emit(self, event: str, **fields: Any) -> None:
-        if self._fp is None:
-            return
         record: dict[str, Any] = {
             "ts": datetime.now(UTC).isoformat(),
             "run_id": self.run_id,
             "event": event,
         }
         record.update(fields)
+        errors = validate_event(record)
+        if errors:
+            raise ValueError(f"invalid trace event: {'; '.join(errors)}")
+        if self._fp is None:
+            return
         self._fp.write(json.dumps(record, sort_keys=True, default=_json_default) + "\n")
         self._fp.flush()
 

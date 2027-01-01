@@ -61,6 +61,17 @@ def _render_badge(decision: str) -> str:
     return f'<span class="badge {css}">{_e(label)}</span>'
 
 
+def _recent_turns_payload(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    payload: list[dict[str, Any]] = []
+    for event in events:
+        if event.get("event") != "context_built":
+            continue
+        recent_turns = event.get("recent_turns")
+        if isinstance(recent_turns, list):
+            payload = [turn for turn in recent_turns if isinstance(turn, dict)]
+    return payload
+
+
 def render_viewer(events: list[dict[str, Any]]) -> str:
     run_id = str(events[0].get("run_id", "unknown")) if events else "unknown"
     route = next((event for event in events if event.get("event") == "route_decided"), {})
@@ -82,7 +93,6 @@ def render_viewer(events: list[dict[str, Any]]) -> str:
         "</div>",
         '<section class="timeline">',
     ]
-    recent_turns: list[dict[str, Any]] = []
     for step in steps:
         step_events = step["events"]
         step_start = step_events[0]
@@ -95,11 +105,9 @@ def render_viewer(events: list[dict[str, Any]]) -> str:
             f"context_tokens={_e(step_start.get('context_tokens', ''))}"
             "</div>"
         )
-        turn: dict[str, Any] = {"step": step["step"], "proposals": [], "tool_results": []}
         for event in step_events:
             name = event.get("event")
             if name == "model_proposed":
-                turn["proposals"] = event.get("proposals", [])
                 proposals_json = json.dumps(event.get("proposals", []), indent=2, sort_keys=True)
                 parts.append(
                     '<div class="proposal">'
@@ -118,13 +126,6 @@ def render_viewer(events: list[dict[str, Any]]) -> str:
                 )
             elif name == "tool_executed":
                 summary = event.get("result_summary", "")
-                turn["tool_results"].append(
-                    {
-                        "tool": event.get("tool"),
-                        "ok": event.get("ok"),
-                        "result_summary": summary,
-                    }
-                )
                 parts.append(
                     '<div class="tool-result">'
                     f"<strong>{_e(event.get('tool', ''))}</strong> "
@@ -148,7 +149,6 @@ def render_viewer(events: list[dict[str, Any]]) -> str:
                     "</div>"
                 )
         parts.append("</article>")
-        recent_turns.append(turn)
     parts.append("</section>")
     if stop is not None:
         parts.append(
@@ -161,9 +161,10 @@ def render_viewer(events: list[dict[str, Any]]) -> str:
             f"<br>{_e(stop.get('detail') or '')}"
             "</section>"
         )
+    recent_turns = _recent_turns_payload(events)
     parts.append(
         '<details class="recent-turns"><summary>Show full recent_turns payload'
-        f"</summary><pre>{_e(json.dumps(recent_turns[-3:], indent=2, sort_keys=True))}</pre>"
+        f"</summary><pre>{_e(json.dumps(recent_turns, indent=2, sort_keys=True))}</pre>"
         "</details>"
     )
     parts.append(
