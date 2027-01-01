@@ -173,6 +173,12 @@ class FinishArgs(BaseModel):
 
 class AskHumanArgs(BaseModel):
     question: str; options: list[str] | None = None
+
+class Message(BaseModel):
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str
+    tool_calls: list[dict[str, Any]] | None = None   # OpenAI assistant tool calls
+    tool_call_id: str | None = None                 # pairs a tool result to its call
 ```
 
 Model seam:
@@ -407,10 +413,10 @@ Fault injection, selected per eval case or env (never random in scripted mode): 
 | Mode | Env | Behaviour | Cost |
 |---|---|---|---|
 | scripted (default) | `RAS_MODE=scripted` | reads a scenario fixture `seed/scripted/<scenario>.json`: an ordered list of turns, each `{proposals:[...], text?, usage?}`; a fixture may declare `after_fault: repeat_proposal` to re-propose the same call after a timeout, or `profile:` variants for failing models (never-finishes, loops, over-cap, injection-following) | $0, usage zeros |
-| live | `RAS_MODE=live` | OpenAI-compatible `POST {RAS_BASE_URL}/chat/completions`, tool-calling; router tier `RAS_MODEL_ROUTER`, agent tier `RAS_MODEL_AGENT`; temperature 0; usage from provider including cache-read tokens | provider prices or `config/pricing.json`; unknown model → cost 0 with a warning logged |
+| live | `RAS_MODE=live` | OpenAI-compatible `POST {RAS_BASE_URL}/chat/completions`, tool-calling; router tier `RAS_MODEL_ROUTER`, agent tier `RAS_MODEL_AGENT`; temperature 0; prior turns preserve assistant `tool_calls` and tool `tool_call_id`; usage from provider including cache-read tokens | provider prices or `config/pricing.json` (keys `input_per_million_usd`, `output_per_million_usd`, `cache_read_per_million_usd`); unknown model → cost 0 with a warning logged |
 | replay | `RAS_MODE=replay` | serves a JSONL recording of live responses, keyed by hash of `(model, tools, messages)` | recorded usage |
 
-Live mode validation: the client must parse provider tool calls into `Proposal`s (args dict validated by the tool schema; invalid args become an instructional error, not a crash); more than 4 proposals truncates with a logged notice. Recording is opt-in (`RAS_RECORD_FIXTURES=1`), writing turns in replay format to `RAS_TRACE_DIR/recordings.jsonl`. Scripted fixtures are reviewed like tests: every scripted turn is hand-written or reviewed, never generated from a live model silently.
+Live mode validation: the client must parse provider tool calls into `Proposal`s (args dict validated by the shared pydantic tool arg models from `ras_tools`; invalid args become an instructional error, not a crash); proposals beyond the request's `max_proposals` truncate with a logged notice. Recording is opt-in (`RAS_RECORD_FIXTURES=1`), writing turns in replay format to `RAS_TRACE_DIR/recordings.jsonl`. Scripted fixtures are reviewed like tests: every scripted turn is hand-written or reviewed, never generated from a live model silently.
 
 ## 14. Traces and viewer
 
@@ -538,7 +544,7 @@ All configuration is environment variables read once into a frozen `Settings` ob
 | `RAS_COMMERCE_DB` | `/data/commerce.db` | commerce-mock SQLite |
 | `RAS_RECORD_FIXTURES` | `0` | opt-in live recording to replay fixtures |
 
-File config: `config/pricing.json` (per-million-token prices by model id), `seed/commerce.yaml`, `seed/memories.json`, `seed/scripted/*.json` (including adversarial scripted scenarios).
+File config: `config/pricing.json` (per-million-token prices by model id, keys `input_per_million_usd`, `output_per_million_usd`, `cache_read_per_million_usd`), `seed/commerce.yaml`, `seed/memories.json`, `seed/scripted/*.json` (including adversarial scripted scenarios).
 
 ## 17. CLI, demo and `just` surfaces
 

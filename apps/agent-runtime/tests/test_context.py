@@ -170,6 +170,22 @@ def test_recent_turns_window_keeps_only_last_three_and_truncates_payloads() -> N
     assert len(notice["payload"]) <= 1200
 
 
+def test_turns_render_openai_tool_calls_and_tool_call_ids() -> None:
+    builder = ContextBuilder(_tools())
+    built = builder.build(GOAL, [], [], [_turn("p1")])
+    recent = built.dynamic_messages[3:]
+    assistant = next(message for message in recent if message.role == "assistant")
+    tool = next(message for message in recent if message.role == "tool")
+    assert assistant.tool_calls == [
+        {
+            "id": "p1",
+            "type": "function",
+            "function": {"name": "lookup_order", "arguments": '{"order_id":"p1"}'},
+        }
+    ]
+    assert tool.tool_call_id == "p1"
+
+
 def test_truncate_tool_payload_leaves_small_payload_verbatim() -> None:
     small = ToolResult(
         proposal_id="p1",

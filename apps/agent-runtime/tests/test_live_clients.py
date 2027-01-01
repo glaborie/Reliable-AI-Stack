@@ -261,7 +261,7 @@ async def test_live_unknown_model_costs_zero_and_warns(
     assert captured
 
 
-async def test_live_truncates_more_than_four_proposals(
+async def test_live_honors_max_proposals(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     calls = [
@@ -285,12 +285,85 @@ async def test_live_truncates_more_than_four_proposals(
                     prefix_messages=[],
                     dynamic_messages=[Message(role="user", content="hi")],
                     tools=[_lookup_schema()],
-                    max_proposals=4,
+                    max_proposals=2,
                     allow_tools=["lookup_order"],
                 )
             )
-    assert len(response.batch.proposals) == 4
-    assert any("truncating" in record.message for record in caplog.records)
+    assert len(response.batch.proposals) == 2
+    assert any("truncating to 2" in record.message for record in caplog.records)
+
+
+async def test_live_preserves_tool_calls_and_tool_call_id_round_trip(
+    tmp_path: Path,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        if len(captured) == 1:
+            return httpx.Response(
+                200,
+                json=_response_payload(
+                    tool_calls=[
+                        {
+                            "id": "call_abc",
+                            "type": "function",
+                            "function": {
+                                "name": "lookup_order",
+                                "arguments": '{"order_id": "ord_4471"}',
+                            },
+                        }
+                    ]
+                ),
+            )
+        return httpx.Response(
+            200,
+            json=_response_payload(
+                tool_calls=[
+                    {
+                        "id": "call_finish",
+                        "type": "function",
+                        "function": {
+                            "name": "finish",
+                            "arguments": '{"summary":"done","actions_taken":[]}',
+                        },
+                    }
+                ]
+            ),
+        )
+
+    state = InMemoryStateStore()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        live = LiveModelClient("http://live.test/v1", None, client=http_client, pricing={})
+        loop = AgentLoop(
+            live,
+            FakeCommerce(),
+            state,
+            Settings(trace_dir=str(tmp_path / "traces")),
+            state=state,
+        )
+        result = await loop.run(REQUEST_ID, "cus_1042", GOAL, task_type=TaskType.refund_dispute)
+    assert result.stop_reason == StopReason.completed
+    assert len(captured) == 2
+    second_messages = captured[1]["messages"]
+    assistant_turn = next(
+        message
+        for message in second_messages
+        if message["role"] == "assistant" and message.get("tool_calls")
+    )
+    assert assistant_turn["tool_calls"] == [
+        {
+            "id": "call_abc",
+            "type": "function",
+            "function": {
+                "name": "lookup_order",
+                "arguments": '{"order_id":"ord_4471"}',
+            },
+        }
+    ]
+    tool_turn = next(message for message in second_messages if message["role"] == "tool")
+    assert tool_turn["tool_call_id"] == "call_abc"
+    assert "ord_4471" in tool_turn["content"]
 
 
 async def test_live_invalid_tool_args_become_instructional_errors(
@@ -500,6 +573,17 @@ def test_build_model_client_modes_and_missing_live_config(tmp_path: Path) -> Non
     assert isinstance(replay, ReplayModelClient)
     assert load_pricing(ROOT / "config" / "pricing.json")
     assert compute_cost_usd("unknown", 1000, 1000, 0, {}) == Decimal("0")
+    pricing = {
+        "m": {
+            "input_per_million_usd": 2,
+            "output_per_million_usd": 4,
+            "cache_read_per_million_usd": 1,
+        }
+    }
+    assert compute_cost_usd("m", 1_000_000, 1_000_000, 500_000, pricing) == Decimal("5.5")
+    assert compute_cost_usd("m", 1_000_000, 0, 0, {"m": {"input": 2, "output": 4}}) == Decimal(
+        "0"
+    )
 
 
 def test_ras_eval_live_flag_uses_live_client_factory(

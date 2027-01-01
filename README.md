@@ -28,7 +28,7 @@ flowchart LR
 
 Three containers from one uv workspace:
 
-- `agent-runtime` — router, loop, context, gate, ledger, CLI `ras`.
+- `agent-runtime` — router, loop (`loop.py` + `resume.py`), context, gate, ledger, tracing, CLI `ras`; tool specs/executors live in `ras_tools`.
 - `commerce-mock` — seeded HTTP service on `:8001` with idempotent refunds and fault injection.
 - `evals` — trace writer, graders, pass^k eval runner, static viewer generator.
 
@@ -36,7 +36,7 @@ Three containers from one uv workspace:
 
 | Failure in a bare loop | Box that fixes it | Where |
 |---|---|---|
-| Wrong tool chosen | Coarse, distinct, typed, few tools | `ras_runtime/loop.py` tool schemas |
+| Wrong tool chosen | Coarse, distinct, typed, few tools | `ras_tools/catalog.py` tool specs |
 | Policy rule forgotten at step 9 | Context builder with fixed sections and stable prefix | `ras_runtime/context.py` |
 | Model sees stale memory as permission | Memory separated from policy; gate never reads memory | `ras_runtime/gate.py`, `ras_state` |
 | Double refund on retry or crash | Ledger + code-derived idempotency key | `ras_state.state.LedgerExecutor` |
