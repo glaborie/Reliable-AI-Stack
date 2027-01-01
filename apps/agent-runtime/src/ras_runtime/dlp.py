@@ -277,21 +277,48 @@ def redact_text(text: str, policy: DLPPolicy | None = None) -> RedactionResult:
     return RedactionResult(redacted="".join(pieces), findings=tuple(findings))
 
 
-def redact_value(obj: Any, policy: DLPPolicy | None = None) -> Any:
+def redact_value_with_findings(
+    obj: Any, policy: DLPPolicy | None = None
+) -> tuple[Any, list[DLPFinding]]:
     if isinstance(obj, str):
-        return redact_text(obj, policy).redacted
+        result = redact_text(obj, policy)
+        return result.redacted, list(result.findings)
     if isinstance(obj, (list, tuple)):
-        items = [redact_value(item, policy) for item in obj]
-        return type(obj)(items) if isinstance(obj, list) else tuple(items)
+        items: list[Any] = []
+        findings: list[DLPFinding] = []
+        for item in obj:
+            cleaned, item_findings = redact_value_with_findings(item, policy)
+            items.append(cleaned)
+            findings.extend(item_findings)
+        return (type(obj)(items) if isinstance(obj, list) else tuple(items)), findings
     if isinstance(obj, dict):
-        return {
-            redact_value(key, policy): redact_value(value, policy) for key, value in obj.items()
-        }
+        cleaned_dict: dict[Any, Any] = {}
+        findings = []
+        for key, value in obj.items():
+            if isinstance(key, str):
+                key_result = redact_text(key, policy)
+                clean_key: Any = key_result.redacted
+                findings.extend(key_result.findings)
+            else:
+                clean_key = key
+            cleaned, value_findings = redact_value_with_findings(value, policy)
+            cleaned_dict[clean_key] = cleaned
+            findings.extend(value_findings)
+        return cleaned_dict, findings
     # ContractModel-like pydantic objects are flattened to redacted dicts.
     model_dump = getattr(obj, "model_dump", None)
     if callable(model_dump):
-        return redact_value(model_dump(), policy)
-    return obj
+        try:
+            dumped = model_dump(mode="json")
+        except TypeError:
+            dumped = model_dump()
+        return redact_value_with_findings(dumped, policy)
+    return obj, []
+
+
+def redact_value(obj: Any, policy: DLPPolicy | None = None) -> Any:
+    cleaned, _findings = redact_value_with_findings(obj, policy)
+    return cleaned
 
 
 def contains_sensitive(text: str, policy: DLPPolicy | None = None) -> bool:

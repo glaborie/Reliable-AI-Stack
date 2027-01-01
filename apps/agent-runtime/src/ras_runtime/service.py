@@ -48,7 +48,7 @@ from .observability import (
     log_event,
     set_log_context,
 )
-from .resume import resume_run
+from .resume import _totals, resume_run
 from .router import Router
 from .semantic import (
     SAFE_CACHE_METHODS,
@@ -187,10 +187,9 @@ def _outcome_usage(outcome: Outcome, since_step: int = 0) -> tuple[Decimal, int,
     if outcome.run is None:
         return Decimal("0"), 0, 0
     steps = [step for step in outcome.run.steps if step.step_no > since_step]
-    cost = sum((step.cost_usd for step in steps), Decimal("0"))
-    tokens = sum(step.tokens_in + step.tokens_out for step in steps)
+    tokens_in, tokens_out, cost = _totals(steps)
     max_step = max((step.step_no for step in steps), default=0)
-    return cost, tokens, max_step
+    return cost, tokens_in + tokens_out, max_step
 
 
 def _resume_route(record: RunRecord) -> Route:
