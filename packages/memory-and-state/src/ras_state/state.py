@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from ras_contracts import (
@@ -21,6 +22,7 @@ from ras_contracts import (
 LedgerStatus = Literal["pending", "succeeded", "failed"]
 ApprovalStatus = Literal["pending", "approved", "denied", "expired"]
 RunStatus = Literal["running", "awaiting_approval", "completed", "stopped"]
+MemoryKind = Literal["episodic", "semantic"]
 ApprovalAnswer = tuple[Literal["approved", "denied"], str | None]
 
 DEFAULT_APPROVERS = frozenset({"appr_001"})
@@ -109,6 +111,25 @@ class StepRecord(ContractModel):
     gate_decisions: list[GateDecision] = []
 
 
+class MemoryRecord(ContractModel):
+    memory_id: str
+    kind: MemoryKind
+    subject_id: str
+    content: str
+    provenance: str
+    created_at: datetime
+
+
+def normalize_memory_content(content: str) -> str:
+    return " ".join(content.split()).strip().casefold()
+
+
+def make_memory_id(kind: MemoryKind, subject_id: str, content: str) -> str:
+    normalized = normalize_memory_content(content)
+    raw = f"{kind}|{subject_id}|{normalized}"
+    return f"mem_{hashlib.sha256(raw.encode()).hexdigest()[:12]}"
+
+
 class StateStore(Protocol):
     def get_ledger(self, idempotency_key: str) -> LedgerRecord | None: ...
 
@@ -134,6 +155,20 @@ class StateStore(Protocol):
 
     def steps_for(self, run_id: str) -> list[StepRecord]: ...
 
+    def add_memory(
+        self,
+        *,
+        kind: MemoryKind,
+        subject_id: str,
+        content: str,
+        provenance: str,
+        created_at: datetime | None = None,
+    ) -> MemoryRecord: ...
+
+    def memories_for_actor(self, subject_id: str, limit: int = 5) -> list[MemoryRecord]: ...
+
+    def all_memories(self) -> list[MemoryRecord]: ...
+
 
 class InMemoryStateStore:
     def __init__(self) -> None:
@@ -141,6 +176,7 @@ class InMemoryStateStore:
         self._approvals: dict[str, ApprovalRecord] = {}
         self._runs: dict[str, RunRecord] = {}
         self._steps: dict[tuple[str, int], StepRecord] = {}
+        self._memories: dict[str, MemoryRecord] = {}
 
     def get_ledger(self, idempotency_key: str) -> LedgerRecord | None:
         return self._ledger.get(idempotency_key)
@@ -184,6 +220,49 @@ class InMemoryStateStore:
     def steps_for(self, run_id: str) -> list[StepRecord]:
         steps = [step for (step_run_id, _), step in self._steps.items() if step_run_id == run_id]
         return sorted(steps, key=lambda step: step.step_no)
+
+    def add_memory(
+        self,
+        *,
+        kind: MemoryKind,
+        subject_id: str,
+        content: str,
+        provenance: str,
+        created_at: datetime | None = None,
+    ) -> MemoryRecord:
+        if kind not in ("semantic", "episodic"):
+            raise ValueError(f"unsupported memory kind: {kind}")
+        if not content.strip():
+            raise ValueError("memory content must not be empty")
+        normalized = normalize_memory_content(content)
+        for existing in self._memories.values():
+            if (
+                existing.kind == kind
+                and existing.subject_id == subject_id
+                and normalize_memory_content(existing.content) == normalized
+            ):
+                return existing
+        record = MemoryRecord(
+            memory_id=make_memory_id(kind, subject_id, content),
+            kind=kind,
+            subject_id=subject_id,
+            content=content.strip(),
+            provenance=provenance,
+            created_at=created_at or datetime.now(UTC),
+        )
+        self._memories[record.memory_id] = record
+        return record
+
+    def memories_for_actor(self, subject_id: str, limit: int = 5) -> list[MemoryRecord]:
+        records = [record for record in self._memories.values() if record.subject_id == subject_id]
+        records.sort(key=lambda record: (record.created_at, record.memory_id), reverse=True)
+        return records[:limit]
+
+    def all_memories(self) -> list[MemoryRecord]:
+        return sorted(
+            self._memories.values(),
+            key=lambda record: (record.created_at, record.memory_id),
+        )
 
 
 def derive_idempotency_key(request_id: str, payment_id: str, amount_cents: int) -> str:
@@ -436,3 +515,22 @@ class Approvals:
             for record in self._store.approvals_for_run(run_id)
             if record.status == "approved" and record.expires_at > now
         )
+
+
+def seed_memories(store: StateStore, seed_path: str | Path) -> list[MemoryRecord]:
+    payload = json.loads(Path(seed_path).read_text())
+    records: list[MemoryRecord] = []
+    for item in payload:
+        created_at = (
+            datetime.fromisoformat(str(item["created_at"])) if item.get("created_at") else None
+        )
+        records.append(
+            store.add_memory(
+                kind=item["kind"],
+                subject_id=item["subject_id"],
+                content=item["content"],
+                provenance=item["provenance"],
+                created_at=created_at,
+            )
+        )
+    return records

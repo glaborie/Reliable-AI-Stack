@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import httpx
 from ras_contracts import (
@@ -67,6 +68,7 @@ class RequestService:
         self._model_client = model_client
         self._commerce = commerce
         self._settings = settings
+        self._state = state if state is not None else store
         self._router = Router(model_client, settings, sink)
         self._loop = AgentLoop(
             model_client,
@@ -82,6 +84,17 @@ class RequestService:
     async def handle(self, request_id: str, actor_id: str, goal: str) -> Outcome:
         route = await self._router.route(goal)
         if route.branch == RouteBranch.human:
+            now = datetime.now(UTC)
+            self._state.add_memory(
+                kind="episodic",
+                subject_id=actor_id,
+                content=(
+                    f"Request {request_id} on {now.date().isoformat()}: "
+                    f"needs_human. Human handoff for {route.task_type.value}."
+                ),
+                provenance=f"runtime:human:{request_id}",
+                created_at=now,
+            )
             return Outcome(
                 request_id,
                 route,
