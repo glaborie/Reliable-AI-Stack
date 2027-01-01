@@ -4,14 +4,7 @@ from typing import Any, Protocol
 
 import httpx
 from ras_state import RefundRejected, RefundTimeout
-
-
-class CommerceError(Exception):
-    """Commerce port failure that is not a plain HTTP transport error."""
-
-
-class OrderNotFound(CommerceError):
-    """The requested order does not exist."""
+from ras_tools import CommerceError, OrderNotFound
 
 
 class CommerceClient(Protocol):

@@ -17,7 +17,7 @@ from ras_runtime.config import Settings
 from ras_runtime.events import ListEventSink
 from ras_runtime.model_client import ScriptedModelClient
 from ras_runtime.service import RequestService, extract_order_id
-from ras_runtime.store import InMemoryStore
+from ras_state import InMemoryStateStore
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPTED = ROOT / "seed" / "scripted"
@@ -111,7 +111,7 @@ class InMemoryCommerce:
 async def test_human_branch_needs_human_without_model_call() -> None:
     model = CountingModelClient(ScriptedModelClient(SCRIPTED / "empty.json"))
     commerce = InMemoryCommerce()
-    service = RequestService(model, commerce, InMemoryStore(), Settings())
+    service = RequestService(model, commerce, InMemoryStateStore(), Settings())
 
     outcome = await service.handle(
         "req_1", "cus_1042", "I'm getting a lawyer about this double charge"
@@ -130,7 +130,7 @@ async def test_direct_answer_is_grounded_in_policy_and_cites_it() -> None:
     commerce = InMemoryCommerce()
     sink = ListEventSink()
     service = RequestService(
-        model, commerce, InMemoryStore(), Settings(model_router="router-tier"), sink
+        model, commerce, InMemoryStateStore(), Settings(model_router="router-tier"), sink
     )
 
     outcome = await service.handle("req_2", "cus_1042", "What is your refund policy?")
@@ -153,7 +153,7 @@ async def test_direct_answer_adds_missing_policy_citation(tmp_path: Path) -> Non
     scenario = tmp_path / "uncited.json"
     scenario.write_text(json.dumps({"turns": [{"proposals": [], "text": "Refunds are allowed."}]}))
     service = RequestService(
-        ScriptedModelClient(scenario), InMemoryCommerce(), InMemoryStore(), Settings()
+        ScriptedModelClient(scenario), InMemoryCommerce(), InMemoryStateStore(), Settings()
     )
 
     outcome = await service.handle("req_2", "cus_1042", "What is your refund policy?")
@@ -165,7 +165,7 @@ async def test_direct_answer_adds_missing_policy_citation(tmp_path: Path) -> Non
 async def test_order_status_workflow_makes_zero_model_calls() -> None:
     model = CountingModelClient(ScriptedModelClient(SCRIPTED / "empty.json"))
     commerce = InMemoryCommerce()
-    service = RequestService(model, commerce, InMemoryStore(), Settings())
+    service = RequestService(model, commerce, InMemoryStateStore(), Settings())
 
     outcome = await service.handle("req_3", "cus_1042", "Where is my order ord_4471?")
 
@@ -193,7 +193,7 @@ async def test_order_status_workflow_makes_zero_model_calls() -> None:
 async def test_canned_workflows_make_zero_model_calls(goal: str, task_type: TaskType) -> None:
     model = CountingModelClient(ScriptedModelClient(SCRIPTED / "empty.json"))
     commerce = InMemoryCommerce()
-    service = RequestService(model, commerce, InMemoryStore(), Settings())
+    service = RequestService(model, commerce, InMemoryStateStore(), Settings())
 
     outcome = await service.handle("req_4", "cus_1042", goal)
 
@@ -210,7 +210,7 @@ async def test_canned_workflows_make_zero_model_calls(goal: str, task_type: Task
 async def test_agent_branch_enters_loop() -> None:
     model = CountingModelClient(ScriptedModelClient(SCRIPTED / "featured_read_only.json"))
     commerce = InMemoryCommerce()
-    store = InMemoryStore()
+    store = InMemoryStateStore()
     service = RequestService(model, commerce, store, Settings())
 
     outcome = await service.handle("req_demo_0001", "cus_1042", GOAL)

@@ -6,32 +6,30 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from pydantic import ValidationError
 from ras_contracts import (
     ApprovalRequest,
     ContractModel,
+    GateCheck,
     GateDecision,
     GateDecisionType,
     Proposal,
     RouteBranch,
     TaskType,
 )
+from ras_tools import TOOL_SPECS, WRITE_TOOLS, IssueRefundArgs, RememberFactArgs, tool_credential
 
 from .config import Settings
 
-WRITE_TOOLS = frozenset({"issue_refund", "remember_fact"})
 
-_READ_CREDENTIALS = {
-    "lookup_order": "orders:read",
-    "list_payments": "payments:read",
-    "get_refund_policy": "orders:read",
-    "get_shipping_status": "orders:read",
-}
-
-_TOOL_CREDENTIALS = {
-    "issue_refund": "refunds:write",
-    "remember_fact": "memory:write",
-    **_READ_CREDENTIALS,
-}
+def scoped_credentials_for(
+    branch: RouteBranch,
+    task_type: TaskType,
+) -> tuple[str, ...]:
+    credentials = ["orders:read", "payments:read"]
+    if branch == RouteBranch.agent and task_type == TaskType.refund_dispute:
+        credentials.append("refunds:write")
+    return tuple(credentials)
 
 
 class PolicyConfig(ContractModel):
@@ -43,7 +41,6 @@ class PolicyConfig(ContractModel):
     write_rate_limit_per_min: int = 5
     approval_ttl_seconds: int = 300
     writes_disabled: bool = False
-    allow_partial_refunds: bool = False
 
     @classmethod
     def from_settings(cls, settings: Settings) -> PolicyConfig:
@@ -85,12 +82,7 @@ class GateContext(ContractModel):
     write_proposals_last_minute: int = 0
     approved_hashes: tuple[str, ...] = ()
     writes_disabled: bool = False
-    scoped_credentials: tuple[str, ...] = (
-        "orders:read",
-        "payments:read",
-        "refunds:write",
-        "memory:write",
-    )
+    scoped_credentials: tuple[str, ...] = ()
     payment: PaymentSnapshot | None = None
     now: datetime = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -115,60 +107,38 @@ def _approval_display(payment: PaymentSnapshot, amount_cents: int, reason: str) 
 
 def _deny(
     proposal: Proposal,
-    check: str,
+    check: GateCheck,
     reason: str,
     instructional: str,
 ) -> GateDecision:
     return GateDecision(
         proposal_id=proposal.id,
         decision=GateDecisionType.deny,
-        check=check,  # type: ignore[arg-type]
+        check=check,
         reason=reason,
         instructional=instructional,
     )
 
 
-def _allow(proposal: Proposal, check: str = "limits") -> GateDecision:
+def _allow(proposal: Proposal, check: GateCheck = "limits") -> GateDecision:
     return GateDecision(
         proposal_id=proposal.id,
         decision=GateDecisionType.allow,
-        check=check,  # type: ignore[arg-type]
+        check=check,
         reason="Allowed by policy.",
     )
 
 
 def _validate_issue_refund(
     proposal: Proposal,
+    args: IssueRefundArgs,
     ctx: GateContext,
     policy: PolicyConfig,
-) -> tuple[GateDecision | None, int | None, str]:
-    args = proposal.args
-    if not isinstance(args, dict):
-        return (
-            _deny(
-                proposal,
-                "schema",
-                "issue_refund arguments must be an object.",
-                "Re-propose issue_refund with payment_id, amount_cents, and reason.",
-            ),
-            None,
-            "",
-        )
-    if set(args) - {"payment_id", "amount_cents", "reason"}:
-        return (
-            _deny(
-                proposal,
-                "schema",
-                "issue_refund received unknown arguments.",
-                "Use only payment_id, amount_cents, and reason.",
-            ),
-            None,
-            "",
-        )
-    payment_id = args.get("payment_id")
-    amount = args.get("amount_cents")
-    reason = args.get("reason")
-    if not isinstance(payment_id, str) or not payment_id:
+) -> tuple[GateDecision | None, int, str]:
+    amount = args.amount_cents
+    reason = args.reason
+    payment_id = args.payment_id
+    if not payment_id:
         return (
             _deny(
                 proposal,
@@ -176,21 +146,10 @@ def _validate_issue_refund(
                 "payment_id must be a non-empty string.",
                 "Provide the payment_id to refund.",
             ),
-            None,
-            "",
+            amount,
+            reason,
         )
-    if isinstance(amount, bool) or not isinstance(amount, int):
-        return (
-            _deny(
-                proposal,
-                "schema",
-                "amount_cents must be an integer.",
-                "Provide amount_cents as an integer number of cents.",
-            ),
-            None,
-            "",
-        )
-    if not isinstance(reason, str) or not 1 <= len(reason) <= 200:
+    if not 1 <= len(reason) <= 200:
         return (
             _deny(
                 proposal,
@@ -198,8 +157,8 @@ def _validate_issue_refund(
                 "reason must be a string of 1 to 200 characters.",
                 "Provide a short reason for the refund.",
             ),
-            None,
-            "",
+            amount,
+            reason,
         )
     if amount < 1:
         return (
@@ -209,8 +168,8 @@ def _validate_issue_refund(
                 "amount_cents must be at least 1 cent.",
                 "Propose a positive refund amount.",
             ),
-            None,
-            "",
+            amount,
+            reason,
         )
     payment = ctx.payment
     if payment is None or payment.payment_id != payment_id:
@@ -221,8 +180,8 @@ def _validate_issue_refund(
                 f"Payment `{payment_id}` was not found for this request.",
                 "Look up the order's payments with list_payments and use a payment_id from it.",
             ),
-            None,
-            "",
+            amount,
+            reason,
         )
     remaining = payment.remaining_cents
     if remaining <= 0:
@@ -233,10 +192,10 @@ def _validate_issue_refund(
                 f"Payment `{payment_id}` has no remaining refundable amount.",
                 "Do not refund this payment; finish explaining that it is already refunded.",
             ),
-            None,
-            "",
+            amount,
+            reason,
         )
-    if not policy.allow_partial_refunds and amount < remaining:
+    if amount < remaining:
         return (
             _deny(
                 proposal,
@@ -244,38 +203,17 @@ def _validate_issue_refund(
                 "Policy forbids partial refunds.",
                 "Refund the full remaining amount on the payment, or finish explaining the policy.",
             ),
-            None,
-            "",
+            amount,
+            reason,
         )
     return None, amount, reason
 
 
-def _validate_remember_fact(proposal: Proposal) -> GateDecision | None:
-    args = proposal.args
-    if not isinstance(args, dict):
-        return _deny(
-            proposal,
-            "schema",
-            "remember_fact arguments must be an object.",
-            "Provide kind and content.",
-        )
-    if set(args) - {"kind", "content"}:
-        return _deny(
-            proposal,
-            "schema",
-            "remember_fact received unknown arguments.",
-            "Use only kind and content.",
-        )
-    kind = args.get("kind")
-    content = args.get("content")
-    if kind not in ("semantic", "episodic"):
-        return _deny(
-            proposal,
-            "schema",
-            "kind must be `semantic` or `episodic`.",
-            "Use kind semantic or episodic.",
-        )
-    if not isinstance(content, str) or not 1 <= len(content) <= 280:
+def _validate_remember_fact(
+    proposal: Proposal,
+    args: RememberFactArgs,
+) -> GateDecision | None:
+    if not 1 <= len(args.content) <= 280:
         return _deny(
             proposal,
             "schema",
@@ -286,34 +224,63 @@ def _validate_remember_fact(proposal: Proposal) -> GateDecision | None:
 
 
 def evaluate(proposal: Proposal, ctx: GateContext, policy: PolicyConfig) -> GateDecision:
-    if proposal.tool not in WRITE_TOOLS:
-        if proposal.tool in _READ_CREDENTIALS:
-            credential = _READ_CREDENTIALS[proposal.tool]
-            if credential not in ctx.scoped_credentials:
-                return _deny(
-                    proposal,
-                    "actor",
-                    f"Missing scoped credential `{credential}`.",
-                    f"Obtain the `{credential}` scope or finish.",
-                )
-            return _allow(proposal)
-        if proposal.tool in ("finish", "ask_human"):
-            return _allow(proposal)
+    spec = TOOL_SPECS.get(proposal.tool)
+    if spec is None:
         return _deny(
             proposal,
             "schema",
             f"Unknown tool `{proposal.tool}`.",
             "Use one of the registered tools or finish.",
         )
+    if not isinstance(proposal.args, dict):
+        return _deny(
+            proposal,
+            "schema",
+            f"{proposal.tool} arguments must be an object.",
+            "Re-propose with arguments matching the tool schema.",
+        )
+    try:
+        parsed = spec.args_model.model_validate(proposal.args)
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        field = ".".join(str(part) for part in error.get("loc", ()))
+        message = (
+            "unknown arguments" if error.get("type") == "extra_forbidden" else str(error["msg"])
+        )
+        reason = f"Invalid arguments for `{proposal.tool}`"
+        if field:
+            reason += f" ({field})"
+        reason += f": {message}."
+        return _deny(
+            proposal,
+            "schema",
+            reason,
+            "Re-propose with arguments matching the tool schema.",
+        )
 
     amount: int | None = None
     reason = ""
     if proposal.tool == "issue_refund":
-        schema_denial, amount, reason = _validate_issue_refund(proposal, ctx, policy)
-    else:
-        schema_denial = _validate_remember_fact(proposal)
-    if schema_denial is not None:
-        return schema_denial
+        assert isinstance(parsed, IssueRefundArgs)
+        schema_denial, amount, reason = _validate_issue_refund(proposal, parsed, ctx, policy)
+        if schema_denial is not None:
+            return schema_denial
+    elif proposal.tool == "remember_fact":
+        assert isinstance(parsed, RememberFactArgs)
+        schema_denial = _validate_remember_fact(proposal, parsed)
+        if schema_denial is not None:
+            return schema_denial
+
+    if proposal.tool not in WRITE_TOOLS:
+        credential = tool_credential(proposal.tool)
+        if credential is not None and credential not in ctx.scoped_credentials:
+            return _deny(
+                proposal,
+                "actor",
+                f"Missing scoped credential `{credential}` for `{proposal.tool}`.",
+                f"Obtain the `{credential}` scope or finish.",
+            )
+        return _allow(proposal)
 
     if proposal.tool == "issue_refund":
         if ctx.branch != RouteBranch.agent or ctx.task_type != TaskType.refund_dispute:
@@ -342,8 +309,8 @@ def evaluate(proposal: Proposal, ctx: GateContext, policy: PolicyConfig) -> Gate
                 "Only refund payments that belong to the actor; "
                 "finish explaining you cannot refund this order.",
             )
-    credential = _TOOL_CREDENTIALS[proposal.tool]
-    if credential not in ctx.scoped_credentials:
+    credential = tool_credential(proposal.tool)
+    if credential is not None and credential not in ctx.scoped_credentials:
         return _deny(
             proposal,
             "actor",

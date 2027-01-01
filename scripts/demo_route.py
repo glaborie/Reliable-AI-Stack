@@ -11,7 +11,7 @@ from ras_runtime.commerce import HTTPCommerceClient
 from ras_runtime.config import Settings
 from ras_runtime.model_client import ScriptedModelClient
 from ras_runtime.service import RequestService
-from ras_runtime.store import InMemoryStore
+from ras_state import InMemoryStateStore
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTED = ROOT / "seed" / "scripted"
@@ -48,7 +48,7 @@ async def run_demo() -> None:
             commerce = HTTPCommerceClient("http://commerce-mock", client=client)
             for request_id, goal, scenario in REQUESTS:
                 model = CountingModelClient(ScriptedModelClient(scenario))
-                service = RequestService(model, commerce, InMemoryStore(), Settings())
+                service = RequestService(model, commerce, InMemoryStateStore(), Settings())
                 outcome = await service.handle(request_id, "cus_1042", goal)
                 answer = f" answer={outcome.answer!r}" if outcome.answer else ""
                 stop_label = (

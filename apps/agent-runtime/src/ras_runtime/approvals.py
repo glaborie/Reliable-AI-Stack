@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Literal
 
-from ras_contracts import ApprovalRequest
-from ras_state import ApprovalAnswer
+from ras_contracts import ApprovalOutcome, ApprovalRequest
 
 
 class FixedApprovalSource:
@@ -21,17 +21,22 @@ class FixedApprovalSource:
         request: ApprovalRequest,
         *,
         actor_id: str,
-    ) -> ApprovalAnswer | None:
+    ) -> ApprovalOutcome | None:
         decision = self._decision
         if decision is None:
             return None
-        return decision, self._approver_id
+        return ApprovalOutcome(
+            approval_id=request.approval_id,
+            decision=decision,
+            approver_id=self._approver_id,
+            decided_at=datetime.now(UTC),
+        )
 
 
 class CallbackApprovalSource:
     def __init__(
         self,
-        callback: Callable[[ApprovalRequest], ApprovalAnswer | None],
+        callback: Callable[[ApprovalRequest], ApprovalOutcome | None],
     ) -> None:
         self._callback = callback
 
@@ -40,5 +45,5 @@ class CallbackApprovalSource:
         request: ApprovalRequest,
         *,
         actor_id: str,
-    ) -> ApprovalAnswer | None:
+    ) -> ApprovalOutcome | None:
         return self._callback(request)

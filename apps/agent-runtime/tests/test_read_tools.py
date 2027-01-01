@@ -11,7 +11,7 @@ from ras_runtime.commerce import OrderNotFound
 from ras_runtime.config import Settings
 from ras_runtime.loop import AgentLoop
 from ras_runtime.model_client import ScriptedModelClient
-from ras_runtime.store import InMemoryStore
+from ras_state import InMemoryStateStore
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPTED = ROOT / "seed" / "scripted"
@@ -166,7 +166,9 @@ async def test_read_tools_return_only_minimal_fields(tmp_path: Path) -> None:
             finish_turn(),
         ],
     )
-    loop = AgentLoop(ScriptedModelClient(scenario), FakeCommerce(), InMemoryStore(), Settings())
+    loop = AgentLoop(
+        ScriptedModelClient(scenario), FakeCommerce(), InMemoryStateStore(), Settings()
+    )
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -218,7 +220,7 @@ async def test_list_payments_truncates_at_twenty_with_notice(tmp_path: Path) -> 
     loop = AgentLoop(
         ScriptedModelClient(scenario),
         FakeCommerce(payments={"ord_4476": payments}),
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(),
     )
 
@@ -253,7 +255,7 @@ async def test_parallel_read_batch_runs_concurrently_and_keeps_order(tmp_path: P
             finish_turn(),
         ],
     )
-    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStore(), Settings())
+    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStateStore(), Settings())
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -270,7 +272,7 @@ async def test_batch_over_four_is_rejected_and_nothing_executes(tmp_path: Path) 
     ]
     scenario = scenario_file(tmp_path, [{"proposals": proposals}, finish_turn()])
     commerce = FakeCommerce()
-    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStore(), Settings())
+    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStateStore(), Settings())
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -309,7 +311,7 @@ async def test_write_mixed_batch_is_rejected_and_nothing_executes(tmp_path: Path
         ],
     )
     commerce = FakeCommerce()
-    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStore(), Settings())
+    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStateStore(), Settings())
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -334,7 +336,9 @@ async def test_not_found_error_has_try_next(tmp_path: Path) -> None:
             finish_turn(),
         ],
     )
-    loop = AgentLoop(ScriptedModelClient(scenario), FakeCommerce(), InMemoryStore(), Settings())
+    loop = AgentLoop(
+        ScriptedModelClient(scenario), FakeCommerce(), InMemoryStateStore(), Settings()
+    )
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -353,7 +357,7 @@ async def test_invalid_args_error_has_try_next(tmp_path: Path) -> None:
         ],
     )
     commerce = FakeCommerce()
-    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStore(), Settings())
+    loop = AgentLoop(ScriptedModelClient(scenario), commerce, InMemoryStateStore(), Settings())
 
     result = await loop.run("req_1", "cus_1042", GOAL)
 
@@ -362,6 +366,9 @@ async def test_invalid_args_error_has_try_next(tmp_path: Path) -> None:
     assert error.code == "invalid_args"
     assert error.try_next
     assert commerce.calls == []
+    decision = result.steps[0].gate_decisions[0]
+    assert decision.decision.value == "deny"
+    assert decision.check == "schema"
 
 
 async def test_transport_failure_error_has_try_next(tmp_path: Path) -> None:
@@ -375,7 +382,7 @@ async def test_transport_failure_error_has_try_next(tmp_path: Path) -> None:
     loop = AgentLoop(
         ScriptedModelClient(scenario),
         FakeCommerce(transport_error=True),
-        InMemoryStore(),
+        InMemoryStateStore(),
         Settings(),
     )
 
@@ -390,7 +397,7 @@ async def test_transport_failure_error_has_try_next(tmp_path: Path) -> None:
 
 async def test_scripted_read_investigation_end_to_end() -> None:
     commerce = FakeCommerce()
-    store = InMemoryStore()
+    store = InMemoryStateStore()
     loop = AgentLoop(
         ScriptedModelClient(SCRIPTED / "read_investigation.json"),
         commerce,

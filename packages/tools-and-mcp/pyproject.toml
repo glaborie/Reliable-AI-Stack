@@ -2,7 +2,7 @@
 name = "ras-tools"
 version = "0.1.0"
 requires-python = ">=3.13,<3.14"
-dependencies = []
+dependencies = ["pydantic==2.14.4", "ras-contracts", "ras-state"]
 
 [build-system]
 requires = ["hatchling==1.33.0"]

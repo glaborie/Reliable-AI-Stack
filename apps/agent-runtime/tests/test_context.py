@@ -26,7 +26,6 @@ from ras_runtime.context import (
 )
 from ras_runtime.loop import AgentLoop
 from ras_runtime.model_client import ScriptedModelClient
-from ras_runtime.store import InMemoryStore
 from ras_state import InMemoryStateStore
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -188,16 +187,42 @@ def test_truncate_tool_payload_leaves_small_payload_verbatim() -> None:
     )
     notice = json.loads(truncate_tool_payload(large))
     assert notice["truncated"] is True
-    assert notice["shown"] == 300
-    assert notice["total"] > 300
+    assert notice["token_truncated"] is True
+    assert notice["shown"] == 1
+    assert notice["total"] == 1
     assert len(notice["payload"]) == 1200
+
+
+def test_truncate_tool_payload_reports_item_counts_for_non_payment_lists() -> None:
+    items = [{"id": f"item_{index}", "blob": "x" * 300} for index in range(8)]
+    result = ToolResult(
+        proposal_id="p3",
+        tool="list_items",
+        ok=True,
+        data={"items": items},
+        truncated=True,
+        total_items=12,
+    )
+    notice = json.loads(truncate_tool_payload(result))
+    assert notice["truncated"] is True
+    assert notice["shown"] == 8
+    assert notice["total"] == 12
+    assert notice["token_truncated"] is True
 
 
 def test_prose_only_turn_renders_instructional_nudge() -> None:
     builder = ContextBuilder(_tools())
-    built = builder.build(GOAL, [], [], [TurnSnapshot(proposals=[], results=[])])
+    built = builder.build(
+        GOAL,
+        [],
+        [],
+        [TurnSnapshot(proposals=[], results=[])],
+        nudge_pending=True,
+    )
     assert built.dynamic_messages[-1].role == "user"
     assert built.dynamic_messages[-1].content == NUDGE_MESSAGE
+    without_nudge = builder.build(GOAL, [], [], [TurnSnapshot(proposals=[], results=[])])
+    assert all(message.content != NUDGE_MESSAGE for message in without_nudge.dynamic_messages)
 
 
 def test_action_log_line_matches_spec_example() -> None:
@@ -373,7 +398,7 @@ async def test_prefix_hash_identical_across_every_step_of_all_scripted_scenarios
         loop = AgentLoop(
             ScriptedModelClient(SCRIPTED / scenario_name),
             commerce,
-            InMemoryStore(),
+            InMemoryStateStore(),
             settings,
             state=InMemoryStateStore(),
             approval_source=FixedApprovalSource("approved", "appr_001"),

@@ -290,7 +290,15 @@ async def run_case_once(
         expect = case.get("expect", {})
         failures: list[str] = []
         failures.extend(grade_outcome(expect.get("outcome", {}), actual_outcome))
-        failures.extend(grade_path(expect.get("path", {}), all_events, outcomes, steps))
+        failures.extend(
+            grade_path(
+                expect.get("path", {}),
+                all_events,
+                outcomes,
+                steps,
+                approval_threshold_cents=settings.approval_threshold_cents,
+            )
+        )
         tokens = sum(
             int(event.get("tokens_in", 0)) + int(event.get("tokens_out", 0))
             for event in all_events

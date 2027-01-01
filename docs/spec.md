@@ -313,13 +313,13 @@ Pure deterministic function, no network, no model, no I/O:
 def evaluate(proposal: Proposal, ctx: GateContext, policy: PolicyConfig) -> GateDecision
 ```
 
-`GateContext`: `branch`, `task_type`, `actor_id`, `run_id`, `request_id`, `run_refunded_cents`, `writes_executed_this_run`, `write_proposals_last_minute`, `approved_hashes` (matching and unexpired only), `writes_disabled`.
+`GateContext`: `branch`, `task_type`, `actor_id`, `run_id`, `request_id`, `run_refunded_cents`, `writes_executed_this_run`, `write_proposals_last_minute`, `approved_hashes` (matching and unexpired only), `writes_disabled`, `scoped_credentials` (issued explicitly per run from the route/task type: `orders:read`, `payments:read`, and `refunds:write` only on `agent`/`refund_dispute`; default is empty and a missing credential fails the actor check), trusted `payment` facts (`PaymentSnapshot`, populated by host code from the commerce adapter's responses, never from model-visible tool output), and `now`.
 
 Checks run in this order; the first failure decides:
 
 | # | Check | On success | On failure |
 |---|---|---|---|
-| 1 | **schema** — args validate; for `issue_refund`: `amount_cents` int ≥ 1, ≤ remaining refundable on that payment (`amount_cents - refunded_cents`), payment exists and belongs to an order of the actor; `reason` 1–200 chars | continue | DENY `schema`, instructional error to model, nothing executes |
+| 1 | **schema** — args validate against the tool arg model for every tool; for `issue_refund`: `amount_cents` int ≥ 1, ≤ remaining refundable on that payment (`amount_cents - refunded_cents`), payment exists and belongs to an order of the actor; policy v3 refunds the full remaining amount only (no partial refunds); `reason` 1–200 chars | continue | DENY `schema`, instructional error to model, nothing executes |
 | 2 | **task_scope** — `issue_refund` only when `branch==agent` and `task_type==refund_dispute`; `remember_fact` any agent route; read tools any branch | continue | DENY `task_scope` |
 | 3 | **actor** — actor owns the order; the tool's Scoped Credential (`refunds:write`, short-lived per run; or `orders:read`, `payments:read`) covers the tool; four-eyes checked later at approval | continue | DENY `actor` |
 | 4 | **limits** — writes kill switch off; `amount_cents <= RAS_MAX_REFUND_CENTS` ($100); `run_refunded_cents + amount <= RAS_MAX_RUN_REFUND_CENTS` ($100); `writes_executed_this_run < 1`; write proposals per actor ≤ 5/minute; then `amount_cents > RAS_APPROVAL_THRESHOLD_CENTS` ($25) → REQUIRE_APPROVAL unless a matching unexpired approval exists | ALLOW, or REQUIRE_APPROVAL | DENY `limits` |
