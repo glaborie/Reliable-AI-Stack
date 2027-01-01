@@ -4,6 +4,9 @@ version = "0.1.0"
 requires-python = ">=3.13,<3.14"
 dependencies = []
 
+[project.scripts]
+ras-view = "ras_evals.viewer:main"
+
 [build-system]
 requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"

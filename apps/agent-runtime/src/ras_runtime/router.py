@@ -98,6 +98,11 @@ class Router:
         self._model_client = model_client
         self._settings = settings
         self._sink = sink
+        self._last_latency_ms = 0.0
+
+    @property
+    def last_latency_ms(self) -> float:
+        return self._last_latency_ms
 
     async def route(self, goal: str) -> Route:
         started = time.perf_counter()
@@ -113,6 +118,7 @@ class Router:
         else:
             route = await self._classify(goal)
         latency_ms = round((time.perf_counter() - started) * 1000, 2)
+        self._last_latency_ms = latency_ms
         if self._sink is not None:
             self._sink.emit(
                 {
