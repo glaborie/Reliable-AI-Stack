@@ -57,12 +57,13 @@ class RequestService:
         store: Store,
         settings: Settings,
         sink: EventSink | None = None,
+        human_answer: str | None = None,
     ) -> None:
         self._model_client = model_client
         self._commerce = commerce
         self._settings = settings
         self._router = Router(model_client, settings, sink)
-        self._loop = AgentLoop(model_client, commerce, store, settings)
+        self._loop = AgentLoop(model_client, commerce, store, settings, human_answer=human_answer)
 
     async def handle(self, request_id: str, actor_id: str, goal: str) -> Outcome:
         route = await self._router.route(goal)
