@@ -48,6 +48,7 @@ from .observability import (
     log_event,
     set_log_context,
 )
+from .resume import _totals
 from .router import Router
 from .semantic import (
     SAFE_CACHE_METHODS,
@@ -185,9 +186,8 @@ def _budget_detail(decision: BudgetDecision) -> str:
 def _outcome_usage(outcome: Outcome) -> tuple[Decimal, int]:
     if outcome.run is None:
         return Decimal("0"), 0
-    cost = sum((step.cost_usd for step in outcome.run.steps), Decimal("0"))
-    tokens = sum(step.tokens_in + step.tokens_out for step in outcome.run.steps)
-    return cost, tokens
+    tokens_in, tokens_out, cost = _totals(outcome.run.steps)
+    return cost, tokens_in + tokens_out
 
 
 class RequestService:

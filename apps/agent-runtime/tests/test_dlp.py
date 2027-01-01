@@ -9,6 +9,7 @@ from ras_runtime.dlp import (
     find_violations,
     redact_text,
     redact_value,
+    redact_value_with_findings,
 )
 
 CARD = "4111 1111 1111 1111"
@@ -183,3 +184,16 @@ def test_redact_value_handles_non_string_scalars() -> None:
 def test_contains_sensitive() -> None:
     assert contains_sensitive(f"write to {EMAIL}")
     assert not contains_sensitive("order 4471 refund status")
+
+
+def test_redact_value_with_findings_collects_nested_and_key_findings() -> None:
+    class ModelLike:
+        def model_dump(self) -> dict[str, object]:
+            return {"note": f"email {EMAIL}"}
+
+    payload = {f"key-{EMAIL}": [API_KEY, (AWS_KEY, {"model": ModelLike()})]}
+    cleaned, findings = redact_value_with_findings(payload)
+    assert cleaned == redact_value(payload)
+    assert repr(cleaned).find(EMAIL) == -1
+    assert {finding.category for finding in findings} == {"email", "api_key", "aws_key"}
+    assert all(isinstance(finding, DLPFinding) for finding in findings)

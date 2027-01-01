@@ -308,7 +308,7 @@ def serialize_recent_turns(
 
 async def resume_run(loop: AgentLoop, record: RunRecord) -> RunResult:
     steps = loop._state.steps_for(record.run_id)
-    loop._log_ids = (record.run_id, record.request_id)
+    loop._set_log_ids(record.run_id, record.request_id)
     if record.status in ("completed", "stopped"):
         stop_reason = loop._stop_reason_from_record(record)
         return loop._run_result(record.run_id, record.request_id, stop_reason, steps)

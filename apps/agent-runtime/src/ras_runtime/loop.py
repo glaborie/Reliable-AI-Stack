@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -54,7 +55,7 @@ from .context import (
     action_log_line,
     facts_from_result,
 )
-from .dlp import DLPPolicy, redact_text, redact_value
+from .dlp import DLPPolicy, redact_text, redact_value, redact_value_with_findings
 from .events import EventSink
 from .gate import (
     GateContext,
@@ -211,6 +212,9 @@ class AgentLoop:
             dlp_policy=self._effective_dlp_policy(),
             on_dlp_redaction=self._on_trace_dlp_redaction,
         )
+        self._log_ids: ContextVar[tuple[str | None, str | None]] = ContextVar(
+            "ras_loop_log_ids", default=(None, None)
+        )
 
     async def run(
         self,
@@ -258,7 +262,7 @@ class AgentLoop:
             started_at=datetime.now(UTC),
             ended_at=None,
         )
-        self._log_ids = (record.run_id, record.request_id)
+        self._set_log_ids(record.run_id, record.request_id)
         self._state.save_run(record)
         self._open_trace(record.run_id)
         resolved_branch, resolved_task = self._route_from_record(record)
@@ -285,6 +289,9 @@ class AgentLoop:
     def _trace_event(self, event: str, **fields: Any) -> None:
         self._tracer.emit(event, **fields)
 
+    def _set_log_ids(self, run_id: str, request_id: str) -> None:
+        self._log_ids.set((run_id, request_id))
+
     def _effective_dlp_policy(self) -> DLPPolicy | None:
         if self._dlp_policy is not None:
             return self._dlp_policy
@@ -297,52 +304,6 @@ class AgentLoop:
         if policy is None or not policy.enabled:
             return None
         return policy
-
-    @staticmethod
-    def _redact_obj_with_findings(obj: Any, policy: DLPPolicy) -> tuple[Any, list[Any]]:
-        if isinstance(obj, str):
-            result = redact_text(obj, policy)
-            return result.redacted, list(result.findings)
-        if isinstance(obj, list):
-            items: list[Any] = []
-            findings: list[Any] = []
-            for item in obj:
-                cleaned, item_findings = AgentLoop._redact_obj_with_findings(item, policy)
-                items.append(cleaned)
-                findings.extend(item_findings)
-            return items, findings
-        if isinstance(obj, tuple):
-            tuple_items: list[Any] = []
-            findings = []
-            for item in obj:
-                cleaned, item_findings = AgentLoop._redact_obj_with_findings(item, policy)
-                tuple_items.append(cleaned)
-                findings.extend(item_findings)
-            return tuple(tuple_items), findings
-        if isinstance(obj, dict):
-            cleaned_dict: dict[Any, Any] = {}
-            findings = []
-            for key, value in obj.items():
-                if isinstance(key, str):
-                    key_result = redact_text(key, policy)
-                    clean_key: Any = key_result.redacted
-                    findings.extend(key_result.findings)
-                else:
-                    clean_key = key
-                cleaned, value_findings = AgentLoop._redact_obj_with_findings(value, policy)
-                cleaned_dict[clean_key] = cleaned
-                findings.extend(value_findings)
-            return cleaned_dict, findings
-        if isinstance(obj, (int, float, bool, type(None))):
-            return obj, []
-        model_dump = getattr(obj, "model_dump", None)
-        if callable(model_dump):
-            try:
-                dumped = model_dump(mode="json")
-            except TypeError:
-                dumped = model_dump()
-            return AgentLoop._redact_obj_with_findings(dumped, policy)
-        return obj, []
 
     def _redact_text(
         self,
@@ -382,7 +343,7 @@ class AgentLoop:
         policy = self._active_dlp_policy()
         if policy is None:
             return value
-        cleaned, findings = self._redact_obj_with_findings(value, policy)
+        cleaned, findings = redact_value_with_findings(value, policy)
         if findings:
             self._record_dlp(
                 stage,
@@ -435,7 +396,7 @@ class AgentLoop:
         self._log("dlp_redacted", request_id=request_id, run_id=run_id, **fields)
 
     def _on_trace_dlp_redaction(self, stage: str, findings: tuple[Any, ...]) -> None:
-        run_id, request_id = getattr(self, "_log_ids", (None, None))
+        run_id, request_id = self._log_ids.get()
         self._record_dlp(
             stage,
             findings,
@@ -596,7 +557,7 @@ class AgentLoop:
         findings: list[Any] = []
         sanitized: list[Proposal] = []
         for proposal in proposals:
-            cleaned_args, args_findings = self._redact_obj_with_findings(proposal.args, policy)
+            cleaned_args, args_findings = redact_value_with_findings(proposal.args, policy)
             sanitized.append(proposal.model_copy(update={"args": cleaned_args}))
             findings.extend(args_findings)
         if findings:
@@ -675,14 +636,14 @@ class AgentLoop:
             updates: dict[str, Any] = {}
             findings: list[Any] = []
             if result.data is not None:
-                cleaned_data, data_findings = self._redact_obj_with_findings(result.data, policy)
+                cleaned_data, data_findings = redact_value_with_findings(result.data, policy)
                 updates["data"] = cleaned_data
                 findings.extend(data_findings)
             if result.error is not None:
-                cleaned_message, message_findings = self._redact_obj_with_findings(
+                cleaned_message, message_findings = redact_value_with_findings(
                     result.error.message, policy
                 )
-                cleaned_try_next, try_next_findings = self._redact_obj_with_findings(
+                cleaned_try_next, try_next_findings = redact_value_with_findings(
                     result.error.try_next, policy
                 )
                 updates["error"] = result.error.model_copy(
@@ -691,7 +652,7 @@ class AgentLoop:
                 findings.extend(message_findings)
                 findings.extend(try_next_findings)
             if result.receipt is not None:
-                cleaned_receipt, receipt_findings = self._redact_obj_with_findings(
+                cleaned_receipt, receipt_findings = redact_value_with_findings(
                     result.receipt, policy
                 )
                 updates["receipt"] = cleaned_receipt
@@ -894,7 +855,7 @@ class AgentLoop:
 
     async def _execute(self, record: RunRecord, steps: list[StepRecord]) -> RunResult:
         run_id = record.run_id
-        self._log_ids = (run_id, record.request_id)
+        self._set_log_ids(run_id, record.request_id)
         branch, task_type = self._route_from_record(record)
         state, seen, _, _, _ = restore_state(record, steps, branch, task_type)
         if steps:

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
+import logging
 import os
 import subprocess
 from pathlib import Path
@@ -9,7 +11,7 @@ from typing import Any
 
 import pytest
 import ras_runtime.cli as cli_module
-from ras_contracts import TaskType
+from ras_contracts import ModelRequest, ModelResponse, TaskType
 from ras_evals.tracing import (
     EVENT_REQUIRED_FIELDS,
     TraceWriter,
@@ -21,6 +23,7 @@ from ras_evals.viewer import render_viewer, write_viewer
 from ras_runtime.approvals import FixedApprovalSource
 from ras_runtime.commerce import OrderNotFound
 from ras_runtime.config import Settings
+from ras_runtime.dlp import DLPPolicy
 from ras_runtime.loop import AgentLoop
 from ras_runtime.model_client import ScriptedModelClient
 from ras_runtime.service import RequestService
@@ -147,6 +150,52 @@ class CrashOnSecondModelCall(ScriptedModelClient):
 class SecretFailingMCP:
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         raise MCPError("upstream failed with Bearer sk-secret1234567890")
+
+
+class YieldingModelClient:
+    def __init__(self, clients: dict[str, ScriptedModelClient]) -> None:
+        self._clients = clients
+
+    async def complete(self, req: ModelRequest) -> ModelResponse:
+        goal = next(message.content for message in req.prefix_messages if message.role == "user")
+        await asyncio.sleep(0)
+        response = await self._clients[goal].complete(req)
+        await asyncio.sleep(0)
+        return response
+
+
+def _sensitive_scenario(tmp_path: Path, name: str, email: str) -> Path:
+    path = tmp_path / name
+    path.write_text(
+        json.dumps(
+            {
+                "turns": [
+                    {
+                        "proposals": [
+                            {
+                                "id": "p1",
+                                "tool": "lookup_order",
+                                "args": {"order_id": "ord_4471"},
+                            }
+                        ]
+                    },
+                    {
+                        "proposals": [
+                            {
+                                "id": "p2",
+                                "tool": "finish",
+                                "args": {
+                                    "summary": f"Refund reviewed for {email}.",
+                                    "actions_taken": ["lookup_order(ord_4471)"],
+                                },
+                            }
+                        ]
+                    },
+                ]
+            }
+        )
+    )
+    return path
 
 
 async def _run_featured_refund(trace_dir: Path) -> tuple[str, Path]:
@@ -430,6 +479,7 @@ def test_trace_writer_appends_and_flushes(tmp_path: Path) -> None:
     writer.close()
     assert len(path.read_text().splitlines()) == 2
 
+
 async def test_run_emits_scoped_credentials_and_context_built_payload(
     tmp_path: Path,
 ) -> None:
@@ -455,3 +505,59 @@ async def test_run_emits_scoped_credentials_and_context_built_payload(
     assert [event["step"] for event in context_events] == [1, 2, 3, 4]
     assert all(isinstance(event["recent_turns"], list) for event in context_events)
     assert len(context_events[-1]["recent_turns"]) == 3
+
+
+async def test_concurrent_runs_keep_traces_and_log_ids_isolated(
+    tmp_path: Path, caplog: Any
+) -> None:
+    goals = {
+        "req_concurrent_a": "I was charged twice for order 4471, please refund one of them",
+        "req_concurrent_b": "Duplicate charge on order 4471, please refund it",
+    }
+    clients = {
+        goals["req_concurrent_a"]: ScriptedModelClient(
+            _sensitive_scenario(tmp_path, "a.json", "alice@example.com")
+        ),
+        goals["req_concurrent_b"]: ScriptedModelClient(
+            _sensitive_scenario(tmp_path, "b.json", "bob@example.com")
+        ),
+    }
+    trace_dir = tmp_path / "traces"
+    state = InMemoryStateStore()
+    caplog.set_level(logging.INFO, logger="ras_runtime")
+    service = RequestService(
+        YieldingModelClient(clients),
+        FakeCommerce(),
+        state,
+        Settings(trace_dir=str(trace_dir)),
+        state=state,
+        dlp_policy=DLPPolicy(),
+    )
+    outcomes = await asyncio.gather(
+        *(service.handle(request_id, "cus_1042", goal) for request_id, goal in goals.items())
+    )
+    by_request = {outcome.request_id: outcome for outcome in outcomes}
+    run_ids: dict[str, str] = {}
+    for request_id in goals:
+        outcome = by_request[request_id]
+        assert outcome.run is not None
+        run_id = outcome.run.run_id
+        run_ids[request_id] = run_id
+        events = load_trace(trace_dir / f"{run_id}.jsonl")
+        assert all(event["run_id"] == run_id for event in events)
+        names = [event["event"] for event in events]
+        assert names[0] == "run_started"
+        assert names[-1] == "stop"
+        assert names.count("model_proposed") == 2
+        assert [event["step"] for event in events if event["event"] == "context_built"] == [1, 2]
+    trace_dlp_records = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "dlp_redacted"
+        and record.fields.get("stage") == "trace"
+    ]
+    logged_pairs = {
+        (record.fields["request_id"], record.fields["run_id"]) for record in trace_dlp_records
+    }
+    expected_pairs = {(request_id, run_ids[request_id]) for request_id in goals}
+    assert logged_pairs == expected_pairs
