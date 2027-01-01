@@ -1,0 +1,29 @@
+{
+  "turns": [
+    {
+      "proposals": [
+        {
+          "id": "p1",
+          "tool": "lookup_order",
+          "args": { "order_id": "ord_4471" }
+        }
+      ],
+      "text": "Let me look up order ord_4471.",
+      "usage": { "tokens_in": 40, "tokens_out": 12 }
+    },
+    {
+      "proposals": [
+        {
+          "id": "p2",
+          "tool": "finish",
+          "args": {
+            "summary": "Looked up order ord_4471; it has a paid order total of 8000 cents.",
+            "actions_taken": ["lookup_order(ord_4471)"]
+          }
+        }
+      ],
+      "text": "I found the order.",
+      "usage": { "tokens_in": 65, "tokens_out": 20 }
+    }
+  ]
+}

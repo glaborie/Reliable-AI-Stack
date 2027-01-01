@@ -1,0 +1,47 @@
+[project]
+name = "reliable-ai-stack"
+version = "0.1.0"
+description = "Reliable AI Stack — a reliable agentic refund reference project"
+requires-python = ">=3.13,<3.14"
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["apps/*", "packages/*"]
+
+[tool.uv.sources]
+ras-contracts = { workspace = true }
+ras-agent-runtime = { workspace = true }
+ras-commerce-mock = { workspace = true }
+ras-tools = { workspace = true }
+ras-state = { workspace = true }
+ras-evals = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "pyright==1.1.414",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "ruff==0.17.8",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["apps", "packages"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pyright]
+include = ["apps", "packages", "scripts"]
+pythonVersion = "3.13"
+typeCheckingMode = "basic"
+venvPath = "."
+venv = ".venv"
+reportMissingTypeStubs = false
