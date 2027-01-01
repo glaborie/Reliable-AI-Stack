@@ -14,6 +14,7 @@ from ras_contracts import (
     StopReason,
     TaskType,
 )
+from ras_state import ApprovalSource, StateStore
 
 from .commerce import CommerceClient, CommerceError, OrderNotFound
 from .config import Settings
@@ -60,13 +61,22 @@ class RequestService:
         settings: Settings,
         sink: EventSink | None = None,
         human_answer: str | None = None,
+        state: StateStore | None = None,
+        approval_source: ApprovalSource | None = None,
     ) -> None:
         self._model_client = model_client
         self._commerce = commerce
         self._settings = settings
         self._router = Router(model_client, settings, sink)
         self._loop = AgentLoop(
-            model_client, commerce, store, settings, human_answer=human_answer, sink=sink
+            model_client,
+            commerce,
+            store,
+            settings,
+            human_answer=human_answer,
+            sink=sink,
+            state=state,
+            approval_source=approval_source,
         )
 
     async def handle(self, request_id: str, actor_id: str, goal: str) -> Outcome:

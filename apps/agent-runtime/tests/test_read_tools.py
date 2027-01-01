@@ -114,6 +114,17 @@ class FakeCommerce:
         finally:
             self.active -= 1
 
+    async def refund(
+        self, payment_id: str, amount_cents: int, reason: str, idempotency_key: str
+    ) -> dict[str, Any]:
+        return {
+            "refund_id": f"ref_{payment_id}",
+            "payment_id": payment_id,
+            "amount_cents": amount_cents,
+            "status": "succeeded",
+            "executed_at": "2027-01-01T00:00:00Z",
+        }
+
     async def get_shipping_status(self, order_id: str) -> dict[str, Any]:
         return {
             "order_id": order_id,

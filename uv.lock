@@ -324,6 +324,7 @@ dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
     { name = "ras-contracts" },
+    { name = "ras-state" },
     { name = "typer" },
 ]
 
@@ -332,6 +333,7 @@ requires-dist = [
     { name = "httpx", specifier = "==0.29.0" },
     { name = "pydantic", specifier = "==2.14.4" },
     { name = "ras-contracts", editable = "packages/contracts" },
+    { name = "ras-state", editable = "packages/memory-and-state" },
     { name = "typer", specifier = "==0.35.0" },
 ]
 
@@ -374,6 +376,12 @@ source = { editable = "packages/evals-and-traces" }
 name = "ras-state"
 version = "0.1.0"
 source = { editable = "packages/memory-and-state" }
+dependencies = [
+    { name = "ras-contracts" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "ras-contracts", editable = "packages/contracts" }]
 
 [[package]]
 name = "ras-tools"

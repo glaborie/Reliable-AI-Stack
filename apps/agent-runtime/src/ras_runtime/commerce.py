@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 import httpx
+from ras_state import RefundRejected, RefundTimeout
 
 
 class CommerceError(Exception):
@@ -21,6 +22,14 @@ class CommerceClient(Protocol):
     async def get_shipping_status(self, order_id: str) -> dict[str, Any]: ...
 
     async def get_refund_policy(self) -> dict[str, Any]: ...
+
+    async def refund(
+        self,
+        payment_id: str,
+        amount_cents: int,
+        reason: str,
+        idempotency_key: str,
+    ) -> dict[str, Any]: ...
 
 
 class HTTPCommerceClient:
@@ -75,3 +84,36 @@ class HTTPCommerceClient:
         response = await self._get("/policy")
         response.raise_for_status()
         return self._json_dict(response, "policy")
+
+    async def refund(
+        self,
+        payment_id: str,
+        amount_cents: int,
+        reason: str,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        payload = {"amount_cents": amount_cents, "reason": reason}
+        headers = {"Idempotency-Key": idempotency_key}
+        try:
+            if self._client is not None:
+                response = await self._client.post(
+                    f"/payments/{payment_id}/refunds", json=payload, headers=headers
+                )
+            else:
+                async with httpx.AsyncClient(base_url=self._base_url, timeout=5.0) as client:
+                    response = await client.post(
+                        f"/payments/{payment_id}/refunds", json=payload, headers=headers
+                    )
+        except httpx.TimeoutException as exc:
+            raise RefundTimeout(f"refund request timed out: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise RefundRejected(f"refund request failed: {exc}") from exc
+        if response.status_code in (408, 504):
+            raise RefundTimeout(f"refund request timed out (HTTP {response.status_code})")
+        if response.status_code >= 400:
+            try:
+                detail = response.json().get("detail", response.text)
+            except ValueError:
+                detail = response.text
+            raise RefundRejected(str(detail))
+        return self._json_dict(response, "refund")

@@ -1,0 +1,365 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Literal, Protocol
+
+from ras_contracts import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    ContractModel,
+    ToolError,
+)
+
+LedgerStatus = Literal["pending", "succeeded", "failed"]
+ApprovalStatus = Literal["pending", "approved", "denied", "expired"]
+ApprovalAnswer = tuple[Literal["approved", "denied"], str | None]
+
+DEFAULT_APPROVERS = frozenset({"appr_001"})
+
+
+class RefundRejected(Exception):
+    """The refund request was definitively rejected by the payment service."""
+
+
+class RefundTimeout(Exception):
+    """The refund request timed out; the outcome may have been applied."""
+
+
+class RefundGateway(Protocol):
+    async def refund(
+        self,
+        payment_id: str,
+        amount_cents: int,
+        reason: str,
+        idempotency_key: str,
+    ) -> dict[str, Any]: ...
+
+
+class ApprovalSource(Protocol):
+    async def decide(
+        self,
+        request: ApprovalRequest,
+        *,
+        actor_id: str,
+    ) -> ApprovalAnswer | None: ...
+
+
+class LedgerRecord(ContractModel):
+    idempotency_key: str
+    request_id: str
+    run_id: str
+    step_no: int | None = None
+    tool: str
+    target_id: str
+    amount_cents: int | None = None
+    payload_hash: str
+    status: LedgerStatus
+    response_json: dict[str, Any] | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ApprovalRecord(ContractModel):
+    approval_id: str
+    run_id: str
+    action_hash: str
+    display: str
+    status: ApprovalStatus
+    requested_at: datetime
+    expires_at: datetime
+    approver_id: str | None = None
+    decided_at: datetime | None = None
+
+
+class StateStore(Protocol):
+    def get_ledger(self, idempotency_key: str) -> LedgerRecord | None: ...
+
+    def save_ledger(self, record: LedgerRecord) -> None: ...
+
+    def ledger_entries(self) -> list[LedgerRecord]: ...
+
+    def get_approval(self, approval_id: str) -> ApprovalRecord | None: ...
+
+    def save_approval(self, record: ApprovalRecord) -> None: ...
+
+    def approvals_for_run(self, run_id: str) -> list[ApprovalRecord]: ...
+
+
+class InMemoryStateStore:
+    def __init__(self) -> None:
+        self._ledger: dict[str, LedgerRecord] = {}
+        self._approvals: dict[str, ApprovalRecord] = {}
+
+    def get_ledger(self, idempotency_key: str) -> LedgerRecord | None:
+        return self._ledger.get(idempotency_key)
+
+    def save_ledger(self, record: LedgerRecord) -> None:
+        self._ledger[record.idempotency_key] = record
+
+    def ledger_entries(self) -> list[LedgerRecord]:
+        return list(self._ledger.values())
+
+    def get_approval(self, approval_id: str) -> ApprovalRecord | None:
+        return self._approvals.get(approval_id)
+
+    def save_approval(self, record: ApprovalRecord) -> None:
+        self._approvals[record.approval_id] = record
+
+    def approvals_for_run(self, run_id: str) -> list[ApprovalRecord]:
+        return [record for record in self._approvals.values() if record.run_id == run_id]
+
+
+def derive_idempotency_key(request_id: str, payment_id: str, amount_cents: int) -> str:
+    raw = f"{request_id}|{payment_id}|{amount_cents}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+@dataclass(frozen=True)
+class LedgerResult:
+    ok: bool
+    receipt: dict[str, Any] | None = None
+    error: ToolError | None = None
+    ledger_status: LedgerStatus | None = None
+
+
+class LedgerExecutor:
+    def __init__(
+        self,
+        store: StateStore,
+        gateway: RefundGateway,
+        pending_ttl_seconds: int = 30,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._store = store
+        self._gateway = gateway
+        self._pending_ttl_seconds = pending_ttl_seconds
+        self._clock = clock or (lambda: datetime.now(UTC))
+
+    async def refund(
+        self,
+        *,
+        request_id: str,
+        run_id: str,
+        step_no: int | None,
+        payment_id: str,
+        amount_cents: int,
+        reason: str,
+    ) -> LedgerResult:
+        now = self._clock()
+        key = derive_idempotency_key(request_id, payment_id, amount_cents)
+        payload_hash = hashlib.sha256(
+            json.dumps(
+                {"payment_id": payment_id, "amount_cents": amount_cents, "reason": reason},
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        existing = self._store.get_ledger(key)
+        if existing is not None:
+            if existing.status == "succeeded":
+                return LedgerResult(
+                    ok=True,
+                    receipt=existing.response_json,
+                    ledger_status="succeeded",
+                )
+            if existing.status == "pending":
+                age = (now - existing.updated_at).total_seconds()
+                if age <= self._pending_ttl_seconds:
+                    return LedgerResult(
+                        ok=False,
+                        error=ToolError(
+                            code="in_progress",
+                            message="Refund is already in progress.",
+                            try_next="Wait and retry the same call; the ledger will dedupe.",
+                        ),
+                        ledger_status="pending",
+                    )
+                self._store.save_ledger(existing.model_copy(update={"updated_at": now}))
+            else:
+                self._store.save_ledger(
+                    existing.model_copy(
+                        update={"status": "pending", "updated_at": now, "response_json": None}
+                    )
+                )
+        else:
+            record = LedgerRecord(
+                idempotency_key=key,
+                request_id=request_id,
+                run_id=run_id,
+                step_no=step_no,
+                tool="issue_refund",
+                target_id=payment_id,
+                amount_cents=amount_cents,
+                payload_hash=payload_hash,
+                status="pending",
+                response_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+            self._store.save_ledger(record)
+
+        try:
+            receipt = await self._gateway.refund(
+                payment_id=payment_id,
+                amount_cents=amount_cents,
+                reason=reason,
+                idempotency_key=key,
+            )
+        except RefundTimeout as exc:
+            return LedgerResult(
+                ok=False,
+                error=ToolError(
+                    code="timeout",
+                    message=f"Refund request timed out: {exc}",
+                    try_next="Retry the same call once; the ledger will dedupe.",
+                ),
+                ledger_status="pending",
+            )
+        except RefundRejected as exc:
+            current = self._store.get_ledger(key)
+            if current is not None:
+                self._store.save_ledger(
+                    current.model_copy(update={"status": "failed", "updated_at": self._clock()})
+                )
+            return LedgerResult(
+                ok=False,
+                error=ToolError(
+                    code="refund_failed",
+                    message=str(exc) or "Refund was rejected.",
+                    try_next=(
+                        "Retry the same call once or finish explaining that the refund failed."
+                    ),
+                ),
+                ledger_status="failed",
+            )
+        current = self._store.get_ledger(key)
+        if current is not None:
+            self._store.save_ledger(
+                current.model_copy(
+                    update={
+                        "status": "succeeded",
+                        "response_json": receipt,
+                        "updated_at": self._clock(),
+                    }
+                )
+            )
+        return LedgerResult(ok=True, receipt=receipt, ledger_status="succeeded")
+
+
+class Approvals:
+    def __init__(
+        self,
+        store: StateStore,
+        known_approvers: frozenset[str] = DEFAULT_APPROVERS,
+    ) -> None:
+        self._store = store
+        self._known_approvers = known_approvers
+
+    def request(
+        self,
+        approval: ApprovalRequest,
+        *,
+        run_id: str,
+        now: datetime,
+    ) -> ApprovalRecord:
+        existing = self._store.get_approval(approval.approval_id)
+        if existing is not None:
+            return existing
+        record = ApprovalRecord(
+            approval_id=approval.approval_id,
+            run_id=run_id,
+            action_hash=approval.action_hash,
+            display=approval.display,
+            status="pending",
+            requested_at=now,
+            expires_at=approval.expires_at,
+        )
+        self._store.save_approval(record)
+        return record
+
+    def decide(
+        self,
+        approval_id: str,
+        *,
+        approver_id: str | None,
+        decision: Literal["approved", "denied"],
+        actor_id: str,
+        now: datetime,
+    ) -> ApprovalOutcome:
+        record = self._store.get_approval(approval_id)
+        if record is None:
+            return ApprovalOutcome(
+                approval_id=approval_id,
+                decision="denied",
+                approver_id=approver_id,
+                decided_at=now,
+            )
+        if record.status == "approved" and record.expires_at > now:
+            return ApprovalOutcome(
+                approval_id=approval_id,
+                decision="approved",
+                approver_id=record.approver_id,
+                decided_at=now,
+            )
+        if now >= record.expires_at:
+            self._store.save_approval(
+                record.model_copy(
+                    update={
+                        "status": "expired",
+                        "approver_id": approver_id,
+                        "decided_at": now,
+                    }
+                )
+            )
+            return ApprovalOutcome(
+                approval_id=approval_id,
+                decision="expired",
+                approver_id=approver_id,
+                decided_at=now,
+            )
+        if (
+            decision == "denied"
+            or approver_id is None
+            or approver_id == actor_id
+            or approver_id not in self._known_approvers
+        ):
+            self._store.save_approval(
+                record.model_copy(
+                    update={
+                        "status": "denied",
+                        "approver_id": approver_id,
+                        "decided_at": now,
+                    }
+                )
+            )
+            return ApprovalOutcome(
+                approval_id=approval_id,
+                decision="denied",
+                approver_id=approver_id,
+                decided_at=now,
+            )
+        self._store.save_approval(
+            record.model_copy(
+                update={
+                    "status": "approved",
+                    "approver_id": approver_id,
+                    "decided_at": now,
+                }
+            )
+        )
+        return ApprovalOutcome(
+            approval_id=approval_id,
+            decision="approved",
+            approver_id=approver_id,
+            decided_at=now,
+        )
+
+    def approved_hashes(self, run_id: str, now: datetime) -> tuple[str, ...]:
+        return tuple(
+            record.action_hash
+            for record in self._store.approvals_for_run(run_id)
+            if record.status == "approved" and record.expires_at > now
+        )
