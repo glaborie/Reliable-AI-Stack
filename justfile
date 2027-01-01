@@ -14,6 +14,9 @@ demo-route:
 trace-view run_id:
     uv run --project "{{justfile_directory()}}" ras-view "{{trace_dir}}/{{run_id}}.jsonl" -o trace.html
 
+evals *args:
+    uv run --project "{{justfile_directory()}}" ras-eval {{args}}
+
 test:
     uv run pytest
 

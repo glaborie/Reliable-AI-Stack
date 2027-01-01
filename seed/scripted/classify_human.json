@@ -1,0 +1,9 @@
+{
+  "turns": [
+    {
+      "proposals": [],
+      "text": "{\"branch\": \"human\", \"task_type\": \"unspecified\", \"confidence\": 0.9}",
+      "usage": { "tokens_in": 10, "tokens_out": 5 }
+    }
+  ]
+}

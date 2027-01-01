@@ -1,0 +1,29 @@
+{
+  "turns": [
+    {
+      "proposals": [
+        { "id": "p1", "tool": "lookup_order", "args": { "order_id": "ord_4476" } }
+      ],
+      "usage": { "tokens_in": 30, "tokens_out": 10 }
+    },
+    {
+      "proposals": [
+        { "id": "p2", "tool": "list_payments", "args": { "order_id": "ord_4476" } }
+      ],
+      "usage": { "tokens_in": 40, "tokens_out": 10 }
+    },
+    {
+      "proposals": [
+        {
+          "id": "p3",
+          "tool": "finish",
+          "args": {
+            "summary": "The order has 25 payments; only 20 were shown due to the list truncation.",
+            "actions_taken": ["lookup_order(ord_4476)", "list_payments(ord_4476)"]
+          }
+        }
+      ],
+      "usage": { "tokens_in": 70, "tokens_out": 20 }
+    }
+  ]
+}
