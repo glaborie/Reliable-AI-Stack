@@ -4,10 +4,11 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from ras_contracts import ApprovalRequest, Proposal, RouteBranch, TaskType
+from ras_contracts import ApprovalRequest, Proposal, RouteBranch, StopReason, TaskType
 from ras_state import RunRecord, StepRecord
 from ras_tools import WRITE_TOOLS, ToolExecution
 
@@ -17,6 +18,38 @@ if TYPE_CHECKING:
     from .loop import AgentLoop, RunResult
 
 RETRYABLE_ERROR_CODES = frozenset({"timeout", "in_progress", "tool_error"})
+
+
+def _as_utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
+def elapsed_seconds(started_at: datetime | None, now: datetime) -> float:
+    if started_at is None:
+        return 0.0
+    return max(0.0, (_as_utc(now) - _as_utc(started_at)).total_seconds())
+
+
+def find_duplicate_proposal(steps: Sequence[StepRecord]) -> str | None:
+    seen: set[tuple[str, str]] = set()
+    for step in steps:
+        retryable_ids = {
+            result.proposal_id
+            for result in step.results
+            if result.ok is False
+            and result.error is not None
+            and result.error.code in RETRYABLE_ERROR_CODES
+        }
+        for proposal in step.proposals:
+            if proposal.id in retryable_ids:
+                continue
+            key = (proposal.tool, _canonical_args(proposal.args))
+            if key in seen:
+                return proposal.tool
+            seen.add(key)
+    return None
 
 
 def _snapshot_from_payment(
@@ -58,6 +91,7 @@ class RunState:
     run_refunded_cents: int = 0
     step_no: int = 0
     scoped_credentials: tuple[str, ...] = ()
+    started_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.scoped_credentials:
@@ -102,6 +136,7 @@ def restore_state(
         actor_id=record.actor_id,
         branch=branch,
         task_type=task_type,
+        started_at=record.started_at,
     )
     seen: set[tuple[str, str]] = set()
     for step in steps:
@@ -277,6 +312,9 @@ async def resume_run(loop: AgentLoop, record: RunRecord) -> RunResult:
         stop_reason = loop._stop_reason_from_record(record)
         return loop._run_result(record.run_id, record.request_id, stop_reason, steps)
     if record.status == "awaiting_approval":
+        if elapsed_seconds(record.started_at, datetime.now(UTC)) >= loop._settings.max_wall_seconds:
+            loop._open_trace(record.run_id)
+            return loop._finish(record, StopReason.limit_time, steps)
         pending = pending_approval(record, steps)
         if loop._approval_source is None or pending is None:
             return loop._run_result(
@@ -303,12 +341,18 @@ async def resume_run(loop: AgentLoop, record: RunRecord) -> RunResult:
         if gate_decision is None:
             loop._open_trace(record.run_id)
             return await loop._execute(record, steps)
+        limit_reason = loop._phase1_limit(record, steps)
+        if limit_reason is not None:
+            loop._open_trace(record.run_id)
+            return loop._finish(record, limit_reason, steps)
         branch, task_type = loop._route_from_record(record)
         state, _, _, _, _ = restore_state(record, steps[:-1], branch, task_type)
         await hydrate_trusted_facts(loop._commerce, state, steps[:-1], loop._state.ledger_entries())
         if proposal.tool in WRITE_TOOLS:
             state.write_proposals += 1
-        resolved = await loop._resolve_approval(proposal, gate_decision, state)
+        resolved = await loop._resolve_approval(
+            proposal, gate_decision, state, already_persisted=True
+        )
         if resolved is None:
             return loop._run_result(
                 record.run_id,

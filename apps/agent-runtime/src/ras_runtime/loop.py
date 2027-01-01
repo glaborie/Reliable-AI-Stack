@@ -30,7 +30,6 @@ from ras_contracts import (
 from ras_state import (
     Approvals,
     ApprovalSource,
-    InMemoryStateStore,
     LedgerExecutor,
     RunRecord,
     StateStore,
@@ -66,6 +65,8 @@ from .resume import (
     RETRYABLE_ERROR_CODES,
     RunState,
     _totals,
+    elapsed_seconds,
+    find_duplicate_proposal,
     hydrate_trusted_facts,
     nudge_pending,
     restore_state,
@@ -95,6 +96,23 @@ class _ActResult:
     stop_reason: StopReason | None = None
     gate: GateDecision | None = None
     awaiting_approval: ApprovalRequest | None = None
+
+
+def _proposal_key(proposal: Proposal) -> tuple[str, str]:
+    return (
+        proposal.tool,
+        json.dumps(proposal.args, sort_keys=True, default=str),
+    )
+
+
+def _first_duplicate(proposals: list[Proposal], seen: set[tuple[str, str]]) -> Proposal | None:
+    batch_keys: set[tuple[str, str]] = set()
+    for proposal in proposals:
+        key = _proposal_key(proposal)
+        if key in seen or key in batch_keys:
+            return proposal
+        batch_keys.add(key)
+    return None
 
 
 def limit_stop_reason(
@@ -156,7 +174,7 @@ class AgentLoop:
         self._human_answer = human_answer
         self._sink = sink
         self._policy = PolicyConfig.from_settings(settings)
-        self._state = state if state is not None else InMemoryStateStore()
+        self._state = state if state is not None else store
         self._approvals = Approvals(self._state)
         self._ledger = LedgerExecutor(
             self._state,
@@ -302,6 +320,7 @@ class AgentLoop:
                 created_at=datetime.now(UTC),
             )
         tokens_in, tokens_out, cost_usd = _totals(steps)
+        cache_read_tokens = sum(step.cache_read_tokens for step in steps)
         updated = record.model_copy(
             update={
                 "status": status,
@@ -321,7 +340,7 @@ class AgentLoop:
                 steps=len(steps),
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
-                cache_read_tokens=0,
+                cache_read_tokens=cache_read_tokens,
                 cost_usd=float(cost_usd),
             )
         self._close_trace()
@@ -334,27 +353,36 @@ class AgentLoop:
             awaiting,
         )
 
+    def _phase1_limit(self, record: RunRecord, steps: list[StepRecord]) -> StopReason | None:
+        tokens_in, tokens_out, cost_usd = _totals(steps)
+        return limit_stop_reason(
+            steps=len(steps),
+            tokens=tokens_in + tokens_out,
+            elapsed_seconds=elapsed_seconds(record.started_at, datetime.now(UTC)),
+            cost_usd=cost_usd,
+            settings=self._settings,
+        )
+
     async def _execute(self, record: RunRecord, steps: list[StepRecord]) -> RunResult:
         run_id = record.run_id
         branch, task_type = self._route_from_record(record)
-        started = time.monotonic()
-        state, seen, tokens_in, tokens_out, cost_usd = restore_state(
-            record, steps, branch, task_type
-        )
+        state, seen, _, _, _ = restore_state(record, steps, branch, task_type)
         if steps:
             await hydrate_trusted_facts(self._commerce, state, steps, self._state.ledger_entries())
 
         try:
             while True:
-                limit_reason = limit_stop_reason(
-                    steps=len(steps),
-                    tokens=tokens_in + tokens_out,
-                    elapsed_seconds=time.monotonic() - started,
-                    cost_usd=cost_usd,
-                    settings=self._settings,
-                )
+                limit_reason = self._phase1_limit(record, steps)
                 if limit_reason is not None:
                     return self._finish(record, limit_reason, steps)
+                duplicate_tool = find_duplicate_proposal(steps)
+                if duplicate_tool is not None:
+                    return self._finish(
+                        record,
+                        StopReason.stuck_loop,
+                        steps,
+                        f"Repeated proposal for tool `{duplicate_tool}` with identical arguments.",
+                    )
 
                 final_step = len(steps) == self._settings.max_steps - 1
                 tool_names = FINAL_STEP_TOOLS if final_step else TOOL_NAMES
@@ -407,9 +435,6 @@ class AgentLoop:
                     )
 
                 response = await self._model_client.complete(request)
-                tokens_in += response.usage.tokens_in
-                tokens_out += response.usage.tokens_out
-                cost_usd += response.usage.cost_usd
                 self._trace_event(
                     "model_proposed",
                     step=step_number,
@@ -422,6 +447,14 @@ class AgentLoop:
                 )
 
                 proposals = list(response.batch.proposals)
+                duplicate = _first_duplicate(proposals, seen)
+                if duplicate is not None:
+                    return self._finish(
+                        record,
+                        StopReason.stuck_loop,
+                        steps,
+                        f"Repeated proposal for tool `{duplicate.tool}` with identical arguments.",
+                    )
                 results: list[ToolResult] = []
                 gate_decisions: list[GateDecision] = []
                 stop_reason: StopReason | None = None
@@ -431,21 +464,9 @@ class AgentLoop:
                 if batch_error is not None:
                     results = batch_error
                 else:
-                    runnable: list[Proposal] = []
-                    for proposal in proposals:
-                        key = (
-                            proposal.tool,
-                            json.dumps(proposal.args, sort_keys=True, default=str),
-                        )
-                        if key in seen:
-                            stop_reason = StopReason.stuck_loop
-                            stop_detail = (
-                                f"Repeated proposal for tool `{proposal.tool}` "
-                                "with identical arguments."
-                            )
-                            break
-                        seen.add(key)
-                        runnable.append(proposal)
+                    runnable = list(proposals)
+                    for proposal in runnable:
+                        seen.add(_proposal_key(proposal))
                     if runnable:
                         state.step_no = step_number
                         allowed_tools = set(tool_names)
@@ -464,11 +485,7 @@ class AgentLoop:
                                 and outcome.result.error is not None
                                 and outcome.result.error.code in RETRYABLE_ERROR_CODES
                             ):
-                                key = (
-                                    proposal_item.tool,
-                                    json.dumps(proposal_item.args, sort_keys=True, default=str),
-                                )
-                                seen.discard(key)
+                                seen.discard(_proposal_key(proposal_item))
                             if outcome.gate is not None:
                                 gate_decisions.append(outcome.gate)
                                 action_hash = None
@@ -506,6 +523,7 @@ class AgentLoop:
                     tokens_in=response.usage.tokens_in,
                     tokens_out=response.usage.tokens_out,
                     cost_usd=response.usage.cost_usd,
+                    cache_read_tokens=response.usage.cache_read_tokens,
                     created_at=datetime.now(UTC),
                     gate_decisions=gate_decisions,
                 )
@@ -586,6 +604,28 @@ class AgentLoop:
             ]
         return None
 
+    def _write_proposals_last_minute(
+        self,
+        actor_id: str,
+        now: datetime,
+        *,
+        exclude: tuple[str, str] | None = None,
+    ) -> int:
+        count = 0
+        for run in self._store.list_runs():
+            if run.actor_id != actor_id:
+                continue
+            for step in self._store.steps_for(run.run_id):
+                if elapsed_seconds(step.created_at, now) > 60:
+                    continue
+                for proposal in step.proposals:
+                    if proposal.tool not in WRITE_TOOLS:
+                        continue
+                    if exclude is not None and (run.run_id, proposal.id) == exclude:
+                        continue
+                    count += 1
+        return count
+
     def _gate_decision(
         self,
         proposal: Proposal,
@@ -609,7 +649,9 @@ class AgentLoop:
             run_refunded_cents=state.run_refunded_cents,
             writes_executed_this_run=state.writes_executed,
             write_proposals_last_minute=(
-                state.write_proposals if write_proposals_count is None else write_proposals_count
+                self._write_proposals_last_minute(state.actor_id, now)
+                if write_proposals_count is None
+                else write_proposals_count
             ),
             approved_hashes=self._approvals.approved_hashes(state.run_id, now),
             writes_disabled=self._settings.writes_disabled,
@@ -775,6 +817,8 @@ class AgentLoop:
         proposal: Proposal,
         decision: GateDecision,
         state: RunState,
+        *,
+        already_persisted: bool = False,
     ) -> _ActResult | None:
         approval = decision.approval
         if approval is None:
@@ -794,13 +838,12 @@ class AgentLoop:
         answer = await self._approval_source.decide(approval, actor_id=state.actor_id)
         if answer is None:
             return None
-        decision_label: Literal["approved", "denied"] = (
-            "approved" if answer.decision == "approved" else "denied"
-        )
+        if answer.approval_id != approval.approval_id:
+            return None
         outcome = self._approvals.decide(
             approval.approval_id,
             approver_id=answer.approver_id,
-            decision=decision_label,
+            decision=answer.decision,
             actor_id=state.actor_id,
             now=datetime.now(UTC),
         )
@@ -811,7 +854,11 @@ class AgentLoop:
             approver_id=outcome.approver_id,
         )
         if outcome.decision == "approved":
-            prior_writes = max(state.write_proposals - 1, 0)
+            prior_writes = self._write_proposals_last_minute(
+                state.actor_id,
+                datetime.now(UTC),
+                exclude=(state.run_id, proposal.id) if already_persisted else None,
+            )
             redecision = self._gate_decision(
                 proposal,
                 state,

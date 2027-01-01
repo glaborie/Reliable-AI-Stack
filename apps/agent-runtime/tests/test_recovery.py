@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -518,3 +518,82 @@ async def test_service_recover_pending_resumes_running_run(tmp_path: Path) -> No
     final_record = SQLiteStateStore(db).get_run_by_request(REQUEST_ID)
     assert final_record is not None
     assert final_record.status == "completed"
+
+
+async def test_awaiting_approval_resume_enforces_wall_clock(tmp_path: Path) -> None:
+    db = tmp_path / "reliable.db"
+    commerce = FakeCommerce()
+    trace_dir = tmp_path / "traces"
+    store = SQLiteStateStore(db)
+    loop1 = AgentLoop(
+        ScriptedModelClient(SCRIPTED / "featured_refund.json"),
+        commerce,
+        store,
+        Settings(trace_dir=str(trace_dir)),
+        state=store,
+        approval_source=None,
+    )
+
+    paused = await loop1.run(REQUEST_ID, "cus_1042", GOAL, task_type=TaskType.refund_dispute)
+    assert paused.awaiting_approval is not None
+    record = SQLiteStateStore(db).get_run_by_request(REQUEST_ID)
+    assert record is not None
+    aged = record.model_copy(update={"started_at": datetime.now(UTC) - timedelta(seconds=61)})
+    SQLiteStateStore(db).save_run(aged)
+
+    resume_store = SQLiteStateStore(db)
+    loop2 = AgentLoop(
+        FailIfCalledClient(),
+        commerce,
+        resume_store,
+        Settings(trace_dir=str(trace_dir)),
+        state=resume_store,
+        approval_source=FixedApprovalSource("approved", "appr_001"),
+    )
+    result = await loop2.run(REQUEST_ID, "cus_1042", GOAL, task_type=TaskType.refund_dispute)
+
+    assert result.stop_reason == StopReason.limit_time
+    assert len(result.steps) == 3
+    assert commerce.refunds == {}
+    final_record = SQLiteStateStore(db).get_run_by_request(REQUEST_ID)
+    assert final_record is not None
+    assert final_record.status == "stopped"
+    assert final_record.stop_reason == "limit_time"
+
+
+async def test_approval_resume_does_not_double_count_persisted_write_proposal(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "reliable.db"
+    commerce = FakeCommerce()
+    trace_dir = tmp_path / "traces"
+    settings = Settings(
+        trace_dir=str(trace_dir),
+        write_rate_limit_per_min=1,
+    )
+    store = SQLiteStateStore(db)
+    loop1 = AgentLoop(
+        ScriptedModelClient(SCRIPTED / "featured_refund.json"),
+        commerce,
+        store,
+        settings,
+        state=store,
+        approval_source=None,
+    )
+
+    paused = await loop1.run(REQUEST_ID, "cus_1042", GOAL, task_type=TaskType.refund_dispute)
+    assert paused.awaiting_approval is not None
+
+    resume_store = SQLiteStateStore(db)
+    loop2 = AgentLoop(
+        ScriptedModelClient(SCRIPTED / "featured_refund.json", start_turn=3),
+        commerce,
+        resume_store,
+        settings,
+        state=resume_store,
+        approval_source=FixedApprovalSource("approved", "appr_001"),
+    )
+    result = await loop2.run(REQUEST_ID, "cus_1042", GOAL, task_type=TaskType.refund_dispute)
+
+    assert result.stop_reason == StopReason.completed
+    assert len(commerce.refunds) == 1
