@@ -542,7 +542,7 @@ class Approvals:
         approval_id: str,
         *,
         approver_id: str | None,
-        decision: Literal["approved", "denied"],
+        decision: Literal["approved", "denied", "expired"],
         actor_id: str,
         now: datetime,
     ) -> ApprovalOutcome:
@@ -552,6 +552,14 @@ class Approvals:
                 None,
                 approval_id=approval_id,
                 decision="denied",
+                approver_id=approver_id,
+                now=now,
+            )
+        if decision == "expired":
+            return self._record_outcome(
+                record,
+                approval_id=approval_id,
+                decision="expired",
                 approver_id=approver_id,
                 now=now,
             )

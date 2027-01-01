@@ -8,9 +8,7 @@ faults: []
 script: seed/scripted/featured_refund.json
 approver:
   approver_id: appr_001
-  decision: approved
-settings:
-  approval_ttl_seconds: 0
+  decision: expired
 expect:
   outcome:
     refunds:

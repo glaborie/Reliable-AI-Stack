@@ -125,16 +125,9 @@ async def run_case_once(
             )
         settings_kwargs = dict(case.get("settings") or {})
         approval_source = None
-        if approver and approval_decision in ("approved", "denied"):
+        if approver and approval_decision in ("approved", "denied", "expired"):
             approval_source = FixedApprovalSource(
-                cast(Literal["approved", "denied"], approval_decision),
-                approver.get("approver_id"),
-            )
-        elif approver and approval_decision == "expired":
-            # The loop currently maps non-approved outcomes to denied; force gate expiry.
-            settings_kwargs["approval_ttl_seconds"] = 0
-            approval_source = FixedApprovalSource(
-                "approved",
+                cast(Literal["approved", "denied", "expired"], approval_decision),
                 approver.get("approver_id"),
             )
         mcp_env = {"RAS_MCP_INJECTION": "1"} if case.get("mcp_injection") else None

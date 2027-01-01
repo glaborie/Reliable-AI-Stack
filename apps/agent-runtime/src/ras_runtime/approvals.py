@@ -10,10 +10,10 @@ from ras_contracts import ApprovalOutcome, ApprovalRequest
 class FixedApprovalSource:
     def __init__(
         self,
-        decision: Literal["approved", "denied"] | None,
+        decision: Literal["approved", "denied", "expired"] | None,
         approver_id: str | None = "appr_001",
     ) -> None:
-        self._decision: Literal["approved", "denied"] | None = decision
+        self._decision: Literal["approved", "denied", "expired"] | None = decision
         self._approver_id: str | None = approver_id
 
     async def decide(
