@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - uses: extractions/setup-just@v4
+      - name: Verify lockfile
+        run: uv lock --check
+      - name: Bootstrap
+        run: just bootstrap
+      - name: Lint
+        run: just lint
+      - name: Test
+        run: just test
