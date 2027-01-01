@@ -11,6 +11,8 @@ from .state import (
     LedgerRecord,
     LedgerResult,
     LedgerStatus,
+    MemoryKind,
+    MemoryRecord,
     RefundGateway,
     RefundRejected,
     RefundTimeout,
@@ -19,6 +21,9 @@ from .state import (
     StateStore,
     StepRecord,
     derive_idempotency_key,
+    make_memory_id,
+    normalize_memory_content,
+    seed_memories,
 )
 
 __all__ = [
@@ -33,6 +38,8 @@ __all__ = [
     "LedgerRecord",
     "LedgerResult",
     "LedgerStatus",
+    "MemoryKind",
+    "MemoryRecord",
     "RefundGateway",
     "RefundRejected",
     "RefundTimeout",
@@ -42,4 +49,7 @@ __all__ = [
     "StateStore",
     "StepRecord",
     "derive_idempotency_key",
+    "make_memory_id",
+    "normalize_memory_content",
+    "seed_memories",
 ]

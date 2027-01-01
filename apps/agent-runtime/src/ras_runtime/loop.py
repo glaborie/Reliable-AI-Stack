@@ -459,6 +459,28 @@ class AgentLoop:
         else:
             status = "stopped"
             ended_at = datetime.now(UTC)
+        if awaiting is None and stop_reason in (
+            StopReason.completed,
+            StopReason.needs_human,
+        ):
+            assert stop_reason is not None
+            step_facts, _, _ = self._context_inputs(steps)
+            facts_line = " ".join(
+                "; ".join(f"{fact.key}={fact.value}" for fact in step_facts).splitlines()
+            )
+            if not facts_line:
+                facts_line = "(no facts)"
+            self._state.add_memory(
+                kind="episodic",
+                subject_id=record.actor_id,
+                content=(
+                    f"Request {record.request_id} on "
+                    f"{record.started_at.date().isoformat()}: {stop_reason.value}. "
+                    f"Facts: {facts_line}"
+                ),
+                provenance=f"runtime:episodic:{record.run_id}",
+                created_at=datetime.now(UTC),
+            )
         updated = record.model_copy(
             update={
                 "status": status,
@@ -501,7 +523,16 @@ class AgentLoop:
 
                 final_step = len(steps) == self._settings.max_steps - 1
                 tool_names = FINAL_STEP_TOOLS if final_step else tuple(_ARGS_MODELS)
-                confirmed_facts, action_log, turns = self._context_inputs(steps)
+                step_facts, action_log, turns = self._context_inputs(steps)
+                memory_facts = [
+                    ConfirmedFact(
+                        key=f"memory.{memory.memory_id}",
+                        value=memory.content,
+                        source=f"memory:{memory.kind}",
+                    )
+                    for memory in self._state.memories_for_actor(record.actor_id, limit=5)
+                ]
+                confirmed_facts = memory_facts + step_facts
                 built = self._context_builder.build(record.goal, confirmed_facts, action_log, turns)
                 request = ModelRequest(
                     model=self._settings.model_agent or "scripted",
@@ -886,6 +917,26 @@ class AgentLoop:
         state: _RunState,
         decision: GateDecision,
     ) -> _ActResult:
+        if proposal.tool == "remember_fact":
+            args = proposal.args
+            kind_value = str(args["kind"])
+            kind: Literal["semantic", "episodic"] = (
+                "semantic" if kind_value == "semantic" else "episodic"
+            )
+            record_memory = self._state.add_memory(
+                kind=kind,
+                subject_id=state.actor_id,
+                content=str(args["content"]),
+                provenance=f"model:{state.run_id}:{state.step_no}",
+                created_at=datetime.now(UTC),
+            )
+            result = ToolResult(
+                proposal_id=proposal.id,
+                tool="remember_fact",
+                ok=True,
+                data={"memory_id": record_memory.memory_id, "recorded": True},
+            )
+            return _ActResult(result, gate=decision)
         if proposal.tool != "issue_refund":
             return _ActResult(
                 _error(

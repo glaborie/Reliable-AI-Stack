@@ -3,11 +3,21 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from .state import ApprovalRecord, LedgerRecord, RunRecord, StepRecord
+from .state import (
+    ApprovalRecord,
+    LedgerRecord,
+    MemoryKind,
+    MemoryRecord,
+    RunRecord,
+    StepRecord,
+    make_memory_id,
+    normalize_memory_content,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -231,6 +241,67 @@ class SQLiteStateStore:
             ).fetchall()
         return [_step_from_row(row) for row in rows]
 
+    def add_memory(
+        self,
+        *,
+        kind: MemoryKind,
+        subject_id: str,
+        content: str,
+        provenance: str,
+        created_at: datetime | None = None,
+    ) -> MemoryRecord:
+        if kind not in ("semantic", "episodic"):
+            raise ValueError(f"unsupported memory kind: {kind}")
+        if not content.strip():
+            raise ValueError("memory content must not be empty")
+        normalized = normalize_memory_content(content)
+        with closing(self._connect()) as connection, connection:
+            rows = connection.execute(
+                "SELECT * FROM memories WHERE kind = ? AND subject_id = ?",
+                (kind, subject_id),
+            ).fetchall()
+            for row in rows:
+                existing = _memory_from_row(row)
+                if normalize_memory_content(existing.content) == normalized:
+                    return existing
+            record = MemoryRecord(
+                memory_id=make_memory_id(kind, subject_id, content),
+                kind=kind,
+                subject_id=subject_id,
+                content=content.strip(),
+                provenance=provenance,
+                created_at=created_at or datetime.now(UTC),
+            )
+            connection.execute(
+                "INSERT INTO memories (memory_id, kind, subject_id, content, provenance, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    record.memory_id,
+                    record.kind,
+                    record.subject_id,
+                    record.content,
+                    record.provenance,
+                    record.created_at.isoformat(),
+                ),
+            )
+        return record
+
+    def memories_for_actor(self, subject_id: str, limit: int = 5) -> list[MemoryRecord]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT * FROM memories WHERE subject_id = ? "
+                "ORDER BY created_at DESC, memory_id DESC LIMIT ?",
+                (subject_id, limit),
+            ).fetchall()
+        return [_memory_from_row(row) for row in rows]
+
+    def all_memories(self) -> list[MemoryRecord]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT * FROM memories ORDER BY created_at, memory_id"
+            ).fetchall()
+        return [_memory_from_row(row) for row in rows]
+
 
 def _json(value: Any) -> str | None:
     if value is None:
@@ -306,6 +377,19 @@ def _step_from_row(row: sqlite3.Row) -> StepRecord:
             "tokens_in": row["tokens_in"] or 0,
             "tokens_out": row["tokens_out"] or 0,
             "cost_usd": Decimal(str(row["cost_usd"] or 0)),
+            "created_at": row["created_at"],
+        }
+    )
+
+
+def _memory_from_row(row: sqlite3.Row) -> MemoryRecord:
+    return MemoryRecord.model_validate(
+        {
+            "memory_id": row["memory_id"],
+            "kind": row["kind"],
+            "subject_id": row["subject_id"],
+            "content": row["content"],
+            "provenance": row["provenance"],
             "created_at": row["created_at"],
         }
     )
