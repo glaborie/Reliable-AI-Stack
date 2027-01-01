@@ -1,0 +1,12 @@
+{
+  "opencode-go/deepseek-v4.1-flash": {
+    "input_per_million_usd": 0.15,
+    "output_per_million_usd": 0.60,
+    "cache_read_per_million_usd": 0.015
+  },
+  "opencode-go/deepseek-v4-pro": {
+    "input_per_million_usd": 0.50,
+    "output_per_million_usd": 2.00,
+    "cache_read_per_million_usd": 0.05
+  }
+}

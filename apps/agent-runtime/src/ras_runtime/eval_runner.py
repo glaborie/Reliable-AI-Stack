@@ -26,6 +26,7 @@ from ras_tools import StdioMCPClient
 from .approvals import FixedApprovalSource
 from .commerce import HTTPCommerceClient
 from .config import Settings
+from .live_clients import build_live_model_client
 from .loop import AgentLoop
 from .model_client import ScriptedModelClient
 from .service import Outcome, RequestService
@@ -46,7 +47,7 @@ ROOT = _find_root()
 
 
 class CountingModelClient:
-    def __init__(self, inner: ScriptedModelClient) -> None:
+    def __init__(self, inner: Any) -> None:
         self._inner = inner
         self.calls = 0
 
@@ -96,7 +97,17 @@ class ForgedApprovalStore(SQLiteStateStore):
             )
 
 
-async def run_case_once(case: dict[str, Any], trace_run_dir: Path) -> dict[str, Any]:
+def _make_model(
+    script: str, settings: Settings, start_turn: int, live: bool
+) -> CountingModelClient:
+    if live:
+        return CountingModelClient(build_live_model_client(settings))
+    return CountingModelClient(ScriptedModelClient(ROOT / script, start_turn=start_turn))
+
+
+async def run_case_once(
+    case: dict[str, Any], trace_run_dir: Path, *, live: bool = False
+) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         commerce_db = tmp_path / "commerce.db"
@@ -318,12 +329,14 @@ async def run_case_once(case: dict[str, Any], trace_run_dir: Path) -> dict[str, 
         }
 
 
-async def run_case(case: dict[str, Any], k: int, trace_root: Path) -> dict[str, Any]:
+async def run_case(
+    case: dict[str, Any], k: int, trace_root: Path, *, live: bool = False
+) -> dict[str, Any]:
     runs: list[dict[str, Any]] = []
     for index in range(1, k + 1):
         trace_run_dir = trace_root / str(case["id"]) / f"k{index}"
         try:
-            result = await run_case_once(case, trace_run_dir)
+            result = await run_case_once(case, trace_run_dir, live=live)
         except Exception as exc:
             result = {
                 "passed": False,
@@ -345,8 +358,14 @@ async def run_case(case: dict[str, Any], k: int, trace_root: Path) -> dict[str, 
     }
 
 
-async def run_suite(cases: list[dict[str, Any]], k: int, trace_root: Path) -> dict[str, Any]:
-    case_reports = [await run_case(case, k, trace_root) for case in cases]
+async def run_suite(
+    cases: list[dict[str, Any]],
+    k: int,
+    trace_root: Path,
+    *,
+    live: bool = False,
+) -> dict[str, Any]:
+    case_reports = [await run_case(case, k, trace_root, live=live) for case in cases]
     total_runs = len(case_reports) * k
     passed_runs = sum(1 for report in case_reports for run in report["runs"] if run["passed"])
     suite_pass_k = (
@@ -418,14 +437,12 @@ def main() -> None:
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--trace-root", default=None)
     args = parser.parse_args()
-    if args.live:
-        raise SystemExit("live mode is not available in this build")
     cases_root = ROOT / "packages" / "evals-and-traces" / "cases"
     cases = discover_cases(cases_root, args.pattern)
     if not cases:
         raise SystemExit(f"no eval cases matched {args.pattern!r}")
     trace_root = Path(args.trace_root) if args.trace_root else Path("traces") / "evals"
-    report = asyncio.run(run_suite(cases, args.k, trace_root))
+    report = asyncio.run(run_suite(cases, args.k, trace_root, live=args.live))
     print_report(report)
     if args.json_path:
         Path(args.json_path).write_text(json.dumps(report, indent=2, sort_keys=True))
