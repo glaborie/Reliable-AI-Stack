@@ -16,6 +16,8 @@ class OrderNotFound(CommerceError):
 class CommerceClient(Protocol):
     async def lookup_order(self, order_id: str) -> dict[str, Any]: ...
 
+    async def list_payments(self, order_id: str) -> list[dict[str, Any]]: ...
+
     async def get_shipping_status(self, order_id: str) -> dict[str, Any]: ...
 
     async def get_refund_policy(self) -> dict[str, Any]: ...
@@ -48,6 +50,18 @@ class HTTPCommerceClient:
             raise OrderNotFound(str(detail))
         response.raise_for_status()
         return self._json_dict(response, "order")
+
+    async def list_payments(self, order_id: str) -> list[dict[str, Any]]:
+        response = await self._get(f"/orders/{order_id}/payments")
+        if response.status_code == 404:
+            detail = response.json().get("detail", f"No order `{order_id}`.")
+            raise OrderNotFound(str(detail))
+        response.raise_for_status()
+        data = self._json_dict(response, "payments")
+        payments = data.get("payments")
+        if not isinstance(payments, list):
+            raise CommerceError("unexpected payments payload")
+        return [payment for payment in payments if isinstance(payment, dict)]
 
     async def get_shipping_status(self, order_id: str) -> dict[str, Any]:
         response = await self._get(f"/orders/{order_id}/shipping")

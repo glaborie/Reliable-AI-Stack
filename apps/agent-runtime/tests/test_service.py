@@ -68,6 +68,24 @@ class InMemoryCommerce:
             raise OrderNotFound(f"No order `{order_id}`.")
         return ORDER
 
+    async def list_payments(self, order_id: str) -> list[dict[str, Any]]:
+        if order_id != "ord_4471":
+            raise OrderNotFound(f"No order `{order_id}`.")
+        return [
+            {
+                "payment_id": "pay_4471_a",
+                "amount_cents": 4000,
+                "status": "captured",
+                "refunded_cents": 0,
+            },
+            {
+                "payment_id": "pay_4471_b",
+                "amount_cents": 4000,
+                "status": "captured",
+                "refunded_cents": 0,
+            },
+        ]
+
     async def get_shipping_status(self, order_id: str) -> dict[str, Any]:
         self.shipping_calls.append(order_id)
         if order_id != "ord_4471":

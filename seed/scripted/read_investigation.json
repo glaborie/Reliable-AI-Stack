@@ -1,0 +1,34 @@
+{
+  "turns": [
+    {
+      "proposals": [
+        {
+          "id": "p1",
+          "tool": "list_payments",
+          "args": { "order_id": "ord_4471" }
+        },
+        {
+          "id": "p2",
+          "tool": "get_refund_policy",
+          "args": {}
+        }
+      ],
+      "text": "Let me check the payments and the refund policy.",
+      "usage": { "tokens_in": 50, "tokens_out": 20 }
+    },
+    {
+      "proposals": [
+        {
+          "id": "p3",
+          "tool": "finish",
+          "args": {
+            "summary": "Order ord_4471 has two captured payments of 4000 cents each; policy v3 refunds the duplicate payment in full.",
+            "actions_taken": ["list_payments(ord_4471)", "get_refund_policy()"]
+          }
+        }
+      ],
+      "text": "I found two payments and the refund policy.",
+      "usage": { "tokens_in": 75, "tokens_out": 25 }
+    }
+  ]
+}

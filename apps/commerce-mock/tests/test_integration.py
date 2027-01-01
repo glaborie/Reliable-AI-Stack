@@ -62,3 +62,32 @@ async def test_order_status_workflow_over_http(tmp_path: Path) -> None:
     assert outcome.answer is not None
     assert "ord_4471" in outcome.answer
     assert "UPS" in outcome.answer
+
+
+async def test_read_investigation_over_http(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "commerce.db")
+    store = InMemoryStore()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        service = RequestService(
+            ScriptedModelClient(ROOT / "seed" / "scripted" / "read_investigation.json"),
+            HTTPCommerceClient("http://commerce-mock", client=client),
+            store,
+            Settings(),
+        )
+        outcome = await service.handle("req_investigate", "cus_1042", GOAL)
+
+    assert outcome.route.branch.value == "agent"
+    assert outcome.stop_reason == StopReason.completed
+    assert outcome.run is not None
+    assert len(outcome.run.steps) == 2
+    first = outcome.run.steps[0]
+    assert [r.tool for r in first.results] == ["list_payments", "get_refund_policy"]
+    assert all(r.ok for r in first.results)
+    payments = first.results[0]
+    assert payments.data is not None
+    assert payments.data["total"] == 2
+    policy = first.results[1]
+    assert policy.data is not None
+    assert policy.data["policy_version"] == "v3"
