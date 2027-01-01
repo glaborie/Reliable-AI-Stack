@@ -110,7 +110,13 @@ class RequestService:
             answer = await self._fixed_workflow(route.task_type, goal)
             return Outcome(request_id, route, StopReason.completed, answer=answer)
         run = await self._loop.run(
-            request_id, actor_id, goal, branch=route.branch, task_type=route.task_type
+            request_id,
+            actor_id,
+            goal,
+            branch=route.branch,
+            task_type=route.task_type,
+            route=route,
+            route_latency_ms=self._router.last_latency_ms,
         )
         return Outcome(
             request_id,

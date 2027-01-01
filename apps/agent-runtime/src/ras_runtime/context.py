@@ -318,6 +318,10 @@ def _result_summary(result: ToolResult | None, gate: GateDecision | None) -> str
     return "ok"
 
 
+def result_summary(result: ToolResult | None, gate: GateDecision | None) -> str:
+    return _result_summary(result, gate)
+
+
 def action_log_line(
     step_no: int,
     proposal: Proposal,

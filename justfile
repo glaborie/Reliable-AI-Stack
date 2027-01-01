@@ -1,4 +1,5 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
+trace_dir := env_var_or_default("RAS_TRACE_DIR", "/data/traces")
 
 bootstrap:
     uv sync --all-packages
@@ -9,6 +10,9 @@ seed:
 
 demo-route:
     uv run python scripts/demo_route.py
+
+trace-view run_id:
+    uv run --project "{{justfile_directory()}}" ras-view "{{trace_dir}}/{{run_id}}.jsonl" -o trace.html
 
 test:
     uv run pytest

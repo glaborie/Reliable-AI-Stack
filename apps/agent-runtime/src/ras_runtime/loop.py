@@ -8,6 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import httpx
@@ -23,6 +24,7 @@ from ras_contracts import (
     ModelClient,
     ModelRequest,
     Proposal,
+    Route,
     RouteBranch,
     StopReason,
     TaskType,
@@ -30,6 +32,7 @@ from ras_contracts import (
     ToolResult,
     ToolSchema,
 )
+from ras_evals.tracing import TraceWriter, sanitize_result_summary
 from ras_state import (
     Approvals,
     ApprovalSource,
@@ -37,6 +40,7 @@ from ras_state import (
     LedgerExecutor,
     RunRecord,
     StateStore,
+    derive_idempotency_key,
 )
 
 from .commerce import CommerceClient, CommerceError, OrderNotFound
@@ -47,6 +51,7 @@ from .context import (
     TurnSnapshot,
     action_log_line,
     facts_from_result,
+    result_summary,
 )
 from .events import EventSink
 from .gate import WRITE_TOOLS, GateContext, PaymentSnapshot, PolicyConfig, evaluate
@@ -230,6 +235,7 @@ class AgentLoop:
         state: StateStore | None = None,
         approval_source: ApprovalSource | None = None,
         mcp_client: MCPToolClient | None = None,
+        trace_dir: str | Path | None = None,
     ) -> None:
         self._model_client = model_client
         self._commerce = commerce
@@ -248,6 +254,8 @@ class AgentLoop:
         self._approval_source = approval_source
         self._mcp_client = mcp_client
         self._context_builder = ContextBuilder(_tool_schemas(tuple(_ARGS_MODELS)))
+        self._trace_dir = trace_dir if trace_dir is not None else settings.trace_dir
+        self._trace: TraceWriter | None = None
 
     async def run(
         self,
@@ -257,23 +265,74 @@ class AgentLoop:
         *,
         branch: RouteBranch = RouteBranch.agent,
         task_type: TaskType = TaskType.unspecified,
+        route: Route | None = None,
+        route_latency_ms: float = 0.0,
     ) -> RunResult:
         existing = self._state.get_run_by_request(request_id)
         if existing is not None:
             return await self._resume(existing)
+        if route is not None:
+            route_json = {
+                **route.model_dump(mode="json"),
+                "latency_ms": route_latency_ms,
+            }
+        else:
+            route_json = {
+                "branch": branch.value,
+                "task_type": task_type.value,
+                "method": "rule",
+                "rule_id": None,
+                "confidence": 1.0,
+                "latency_ms": route_latency_ms,
+            }
         record = RunRecord(
             run_id=f"run_{uuid.uuid4().hex[:12]}",
             request_id=request_id,
             actor_id=actor_id,
             goal=goal,
-            route_json={"branch": branch.value, "task_type": task_type.value},
+            route_json=route_json,
             status="running",
             stop_reason=None,
             started_at=datetime.now(UTC),
             ended_at=None,
         )
         self._state.save_run(record)
+        self._open_trace(record.run_id)
+        self._emit_run_start(record)
         return await self._execute(record, [])
+
+    def _open_trace(self, run_id: str) -> None:
+        self._close_trace()
+        self._trace = TraceWriter(self._trace_dir, run_id)
+
+    def _close_trace(self) -> None:
+        if self._trace is not None:
+            self._trace.close()
+            self._trace = None
+
+    def _trace_event(self, event: str, **fields: Any) -> None:
+        if self._trace is not None:
+            self._trace.emit(event, **fields)
+
+    def _emit_run_start(self, record: RunRecord) -> None:
+        route = record.route_json
+        self._trace_event(
+            "run_started",
+            request_id=record.request_id,
+            actor_id=record.actor_id,
+            goal=record.goal,
+            mode=self._settings.mode,
+            route=route,
+        )
+        self._trace_event(
+            "route_decided",
+            branch=str(route.get("branch", RouteBranch.agent.value)),
+            task_type=str(route.get("task_type", TaskType.unspecified.value)),
+            method=str(route.get("method", "rule")),
+            rule_id=route.get("rule_id"),
+            confidence=float(route.get("confidence", 1.0)),
+            latency_ms=float(route.get("latency_ms", 0.0)),
+        )
 
     @staticmethod
     def _route_from_record(record: RunRecord) -> tuple[RouteBranch, TaskType]:
@@ -307,6 +366,7 @@ class AgentLoop:
                 )
             proposal = self._pending_approval_proposal(steps)
             if proposal is None or not steps:
+                self._open_trace(record.run_id)
                 return await self._execute(record, steps)
             last_step = steps[-1]
             gate_decision = next(
@@ -318,6 +378,7 @@ class AgentLoop:
                 None,
             )
             if gate_decision is None:
+                self._open_trace(record.run_id)
                 return await self._execute(record, steps)
             branch, task_type = self._route_from_record(record)
             state, _, _, _, _ = self._restore(record, steps[:-1], branch, task_type)
@@ -343,7 +404,9 @@ class AgentLoop:
             updated_steps = [*steps[:-1], updated_step]
             resumed_record = record.model_copy(update={"status": "running"})
             self._state.save_run(resumed_record)
+            self._open_trace(record.run_id)
             return await self._execute(resumed_record, updated_steps)
+        self._open_trace(record.run_id)
         return await self._execute(record, steps)
 
     @staticmethod
@@ -506,6 +569,21 @@ class AgentLoop:
             }
         )
         self._state.save_run(updated)
+        if awaiting is None and stop_reason is not None:
+            total_in = sum(step.tokens_in for step in steps)
+            total_out = sum(step.tokens_out for step in steps)
+            total_cost = sum((step.cost_usd for step in steps), Decimal("0"))
+            self._trace_event(
+                "stop",
+                reason=stop_reason.value,
+                detail=detail,
+                steps=len(steps),
+                tokens_in=total_in,
+                tokens_out=total_out,
+                cache_read_tokens=0,
+                cost_usd=float(total_cost),
+            )
+        self._close_trace()
         return RunResult(
             record.run_id,
             record.request_id,
@@ -556,7 +634,15 @@ class AgentLoop:
                     max_proposals=MAX_PROPOSALS_PER_BATCH,
                     allow_tools=list(tool_names),
                 )
+                step_number = len(steps) + 1
                 context_tokens = estimate_context_tokens(request)
+                self._trace_event(
+                    "step_started",
+                    step=step_number,
+                    ctx_hash=built.ctx_hash,
+                    prefix_hash=built.prefix_hash,
+                    context_tokens=context_tokens,
+                )
                 if context_tokens >= self._settings.max_context_tokens:
                     return self._finish(
                         record,
@@ -570,6 +656,16 @@ class AgentLoop:
                 tokens_in += response.usage.tokens_in
                 tokens_out += response.usage.tokens_out
                 cost_usd += response.usage.cost_usd
+                self._trace_event(
+                    "model_proposed",
+                    step=step_number,
+                    model=request.model,
+                    proposals=[
+                        proposal.model_dump(mode="json") for proposal in response.batch.proposals
+                    ],
+                    text=response.batch.text,
+                    usage=response.usage.model_dump(mode="json"),
+                )
 
                 proposals = list(response.batch.proposals)
                 results: list[ToolResult] = []
@@ -597,11 +693,17 @@ class AgentLoop:
                         seen.add(key)
                         runnable.append(proposal)
                     if runnable:
-                        state.step_no = len(steps) + 1
-                        outcomes = await asyncio.gather(
-                            *(self._act(proposal, set(tool_names), state) for proposal in runnable)
+                        state.step_no = step_number
+                        allowed_tools = set(tool_names)
+                        timed_outcomes = await asyncio.gather(
+                            *(
+                                self._timed_act(proposal, allowed_tools, state)
+                                for proposal in runnable
+                            )
                         )
-                        for proposal_item, outcome in zip(runnable, outcomes, strict=True):
+                        for proposal_item, (outcome, duration_ms) in zip(
+                            runnable, timed_outcomes, strict=True
+                        ):
                             results.append(outcome.result)
                             if (
                                 outcome.result.ok is False
@@ -615,7 +717,14 @@ class AgentLoop:
                                 seen.discard(key)
                             if outcome.gate is not None:
                                 gate_decisions.append(outcome.gate)
-                                self._emit_gate(outcome.gate, len(steps) + 1)
+                                self._emit_gate(outcome.gate, step_number)
+                            self._trace_tool(
+                                record,
+                                step_number,
+                                proposal_item,
+                                outcome,
+                                duration_ms,
+                            )
                             if outcome.awaiting_approval is not None:
                                 awaiting_approval = outcome.awaiting_approval
                             if outcome.stop_reason is not None and stop_reason is None:
@@ -675,11 +784,15 @@ class AgentLoop:
             turns.append(TurnSnapshot(proposals=step.proposals, results=step.results))
         return facts, lines, turns
 
+    async def _timed_act(
+        self, proposal: Proposal, allowed_tools: set[str], state: _RunState
+    ) -> tuple[_ActResult, float]:
+        started_act = time.perf_counter()
+        outcome = await self._act(proposal, allowed_tools, state)
+        return outcome, round((time.perf_counter() - started_act) * 1000, 2)
+
     def _emit_gate(self, decision: GateDecision, step_no: int) -> None:
-        if self._sink is None:
-            return
-        event: dict[str, Any] = {
-            "event": "gate_decided",
+        fields: dict[str, Any] = {
             "step": step_no,
             "proposal_id": decision.proposal_id,
             "decision": decision.decision.value,
@@ -687,8 +800,39 @@ class AgentLoop:
             "reason": decision.reason,
         }
         if decision.approval is not None:
-            event["action_hash"] = decision.approval.action_hash
-        self._sink.emit(event)
+            fields["action_hash"] = decision.approval.action_hash
+        if self._sink is not None:
+            self._sink.emit({"event": "gate_decided", **fields})
+        self._trace_event("gate_decided", **fields)
+
+    def _trace_tool(
+        self,
+        record: RunRecord,
+        step_no: int,
+        proposal: Proposal,
+        outcome: _ActResult,
+        duration_ms: float,
+    ) -> None:
+        fields: dict[str, Any] = {
+            "step": step_no,
+            "proposal_id": outcome.result.proposal_id,
+            "tool": outcome.result.tool,
+            "ok": outcome.result.ok,
+            "truncated": outcome.result.truncated,
+            "duration_ms": duration_ms,
+            "result_summary": sanitize_result_summary(result_summary(outcome.result, outcome.gate)),
+        }
+        if outcome.result.tool == "issue_refund" and isinstance(proposal.args, dict):
+            try:
+                payment_id = str(proposal.args.get("payment_id", ""))
+                amount_cents = int(proposal.args.get("amount_cents", 0))
+                key = derive_idempotency_key(record.request_id, payment_id, amount_cents)
+                entry = self._state.get_ledger(key)
+                if entry is not None:
+                    fields["ledger_status"] = entry.status
+            except Exception:
+                pass
+        self._trace_event("tool_executed", **fields)
 
     @staticmethod
     def _validate_batch(proposals: list[Proposal]) -> list[ToolResult] | None:
@@ -874,7 +1018,16 @@ class AgentLoop:
         approval = decision.approval
         if approval is None:
             return None
+        is_new = self._state.get_approval(approval.approval_id) is None
         self._approvals.request(approval, run_id=state.run_id, now=datetime.now(UTC))
+        if is_new:
+            self._trace_event(
+                "approval_requested",
+                approval_id=approval.approval_id,
+                action_hash=approval.action_hash,
+                display=approval.display,
+                expires_at=approval.expires_at.isoformat(),
+            )
         if self._approval_source is None:
             return None
         answer = await self._approval_source.decide(approval, actor_id=state.actor_id)
@@ -887,6 +1040,12 @@ class AgentLoop:
             decision=decision_label,
             actor_id=state.actor_id,
             now=datetime.now(UTC),
+        )
+        self._trace_event(
+            "approval_decided",
+            approval_id=approval.approval_id,
+            decision=outcome.decision,
+            approver_id=outcome.approver_id,
         )
         if outcome.decision == "approved":
             prior_writes = max(state.write_proposals - 1, 0)

@@ -122,6 +122,20 @@ def resume(
     _render_outcome(outcome)
 
 
+@app.command()
+def trace(
+    run_id: Annotated[str, typer.Argument()],
+    trace_dir: Annotated[str | None, typer.Option("--trace-dir")] = None,
+) -> None:
+    settings = Settings.from_env()
+    directory = Path(trace_dir) if trace_dir is not None else Path(settings.trace_dir)
+    path = directory / f"{run_id}.jsonl"
+    if not path.exists():
+        typer.echo(f"trace {run_id} not found at {path}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(path.read_text().rstrip("\n"))
+
+
 def _render_outcome(outcome: Outcome) -> None:
     steps = len(outcome.run.steps) if outcome.run is not None else 0
     stop_label = (
