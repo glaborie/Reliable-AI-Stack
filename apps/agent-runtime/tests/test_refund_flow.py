@@ -326,9 +326,11 @@ async def test_timeout_then_retry_returns_stored_receipt_and_one_refund() -> Non
     assert approvals[0].status == "approved"
 
 
-def test_cli_approval_answer_yes_executes_refund(monkeypatch: Any) -> None:
+def test_cli_approval_answer_yes_executes_refund(monkeypatch: Any, tmp_path: Path) -> None:
     commerce = FakeCommerce()
     monkeypatch.setattr(cli_module, "HTTPCommerceClient", lambda base_url: commerce)
+    monkeypatch.setenv("RAS_DB_PATH", str(tmp_path / "reliable.db"))
+    monkeypatch.setenv("RAS_TRACE_DIR", str(tmp_path / "traces"))
     result = CliRunner().invoke(
         cli_module.app,
         [
@@ -354,9 +356,11 @@ def test_cli_approval_answer_yes_executes_refund(monkeypatch: Any) -> None:
     assert len(commerce.refunds) == 1
 
 
-def test_cli_approval_answer_no_denies_refund(monkeypatch: Any) -> None:
+def test_cli_approval_answer_no_denies_refund(monkeypatch: Any, tmp_path: Path) -> None:
     commerce = FakeCommerce()
     monkeypatch.setattr(cli_module, "HTTPCommerceClient", lambda base_url: commerce)
+    monkeypatch.setenv("RAS_DB_PATH", str(tmp_path / "reliable.db"))
+    monkeypatch.setenv("RAS_TRACE_DIR", str(tmp_path / "traces"))
     result = CliRunner().invoke(
         cli_module.app,
         [
@@ -381,9 +385,11 @@ def test_cli_approval_answer_no_denies_refund(monkeypatch: Any) -> None:
     assert commerce.refunds == {}
 
 
-def test_cli_interactive_approval_prompt_reads_yes(monkeypatch: Any) -> None:
+def test_cli_interactive_approval_prompt_reads_yes(monkeypatch: Any, tmp_path: Path) -> None:
     commerce = FakeCommerce()
     monkeypatch.setattr(cli_module, "HTTPCommerceClient", lambda base_url: commerce)
+    monkeypatch.setenv("RAS_DB_PATH", str(tmp_path / "reliable.db"))
+    monkeypatch.setenv("RAS_TRACE_DIR", str(tmp_path / "traces"))
     result = CliRunner().invoke(
         cli_module.app,
         [

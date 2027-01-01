@@ -23,6 +23,7 @@ from ras_runtime.commerce import OrderNotFound
 from ras_runtime.config import Settings
 from ras_runtime.loop import AgentLoop
 from ras_runtime.model_client import ScriptedModelClient
+from ras_runtime.service import RequestService
 from ras_state import (
     ApprovalRecord,
     InMemoryStateStore,
@@ -481,3 +482,39 @@ def test_cli_run_and_resume_with_sqlite_store(
     assert second.exit_code == 0
     assert "stop_reason=completed" in second.stdout
     assert len(commerce.refunds) == 1
+
+
+async def test_service_recover_pending_resumes_running_run(tmp_path: Path) -> None:
+    db = tmp_path / "reliable.db"
+    commerce = FakeCommerce()
+    store = SQLiteStateStore(db)
+    crashing = CrashOnSecondModelCall(SCRIPTED / "featured_refund.json")
+    loop = AgentLoop(
+        crashing,
+        commerce,
+        store,
+        Settings(),
+        state=store,
+        approval_source=FixedApprovalSource("approved", "appr_001"),
+    )
+    with pytest.raises(Crash):
+        await loop.run(REQUEST_ID, "cus_1042", GOAL, task_type=TaskType.refund_dispute)
+
+    recovered_store = SQLiteStateStore(db)
+    service = RequestService(
+        ScriptedModelClient(SCRIPTED / "featured_refund.json", start_turn=1),
+        commerce,
+        recovered_store,
+        Settings(),
+        state=recovered_store,
+        approval_source=FixedApprovalSource("approved", "appr_001"),
+        router_model_client=ScriptedModelClient(SCRIPTED / "empty.json"),
+    )
+    outcomes = await service.recover_pending()
+
+    assert len(outcomes) == 1
+    assert outcomes[0].stop_reason == StopReason.completed
+    assert len(commerce.refunds) == 1
+    final_record = SQLiteStateStore(db).get_run_by_request(REQUEST_ID)
+    assert final_record is not None
+    assert final_record.status == "completed"
