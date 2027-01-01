@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -460,3 +462,24 @@ def test_default_policy_version_is_stable() -> None:
     cache = SemanticCache(similarity_threshold=0.85, clock=FakeClock())
     cache.put("what is your refund policy", "actor-1", "answer")
     assert cache.get("what is your refund policy", "actor-1", policy_version=DEFAULT_POLICY_VERSION)
+
+def test_sqlite_cache_default_clock_uses_wall_time(tmp_path: Path) -> None:
+    db = tmp_path / "semantic.db"
+    scope = ("actor-1", "tenant-a")
+    with SQLiteSemanticCache(db, ttl_seconds=60.0) as cache:
+        cache.put("what is your refund policy", scope, "30 days")
+
+    with sqlite3.connect(db) as connection:
+        created_at = connection.execute(
+            "SELECT created_at FROM semantic_cache_entries"
+        ).fetchone()[0]
+        assert abs(created_at - time.time()) < 60.0
+        connection.execute(
+            "UPDATE semantic_cache_entries SET created_at = ?",
+            (time.time() - 61.0,),
+        )
+
+    with SQLiteSemanticCache(db, ttl_seconds=60.0) as reopened:
+        assert reopened.get("what is your refund policy", scope) is None
+        assert reopened.stats().size == 0
+

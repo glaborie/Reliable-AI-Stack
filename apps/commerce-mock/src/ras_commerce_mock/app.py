@@ -14,13 +14,16 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from ras_contracts import FaultBody, RefundBody
 
-_SCHEMA = """
+_DROP_SCHEMA = """
 DROP TABLE IF EXISTS refunds;
 DROP TABLE IF EXISTS payments;
 DROP TABLE IF EXISTS shipping;
 DROP TABLE IF EXISTS orders;
 DROP TABLE IF EXISTS policy;
-CREATE TABLE orders (
+"""
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS orders (
     order_id TEXT PRIMARY KEY,
     customer_id TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -28,14 +31,14 @@ CREATE TABLE orders (
     total_cents INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
-CREATE TABLE payments (
+CREATE TABLE IF NOT EXISTS payments (
     payment_id TEXT PRIMARY KEY,
     order_id TEXT NOT NULL REFERENCES orders(order_id),
     amount_cents INTEGER NOT NULL,
     status TEXT NOT NULL,
     refunded_cents INTEGER NOT NULL
 );
-CREATE TABLE refunds (
+CREATE TABLE IF NOT EXISTS refunds (
     idempotency_key TEXT PRIMARY KEY,
     refund_id TEXT NOT NULL UNIQUE,
     payment_id TEXT NOT NULL REFERENCES payments(payment_id),
@@ -43,13 +46,13 @@ CREATE TABLE refunds (
     status TEXT NOT NULL,
     executed_at TEXT NOT NULL
 );
-CREATE TABLE shipping (
+CREATE TABLE IF NOT EXISTS shipping (
     order_id TEXT PRIMARY KEY REFERENCES orders(order_id),
     carrier TEXT NOT NULL,
     status TEXT NOT NULL,
     last_update TEXT NOT NULL
 );
-CREATE TABLE policy (
+CREATE TABLE IF NOT EXISTS policy (
     version TEXT PRIMARY KEY,
     text TEXT NOT NULL
 );
@@ -81,12 +84,27 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
     return connection
 
 
-def seed_database(db_path: str | Path, seed_path: str | Path | None = None) -> None:
+def seed_database(
+    db_path: str | Path,
+    seed_path: str | Path | None = None,
+    *,
+    reset: bool = False,
+) -> None:
     path = Path(seed_path) if seed_path is not None else default_seed_path()
     payload: dict[str, Any] = yaml.safe_load(path.read_text())
     db = Path(db_path)
     db.parent.mkdir(parents=True, exist_ok=True)
     with closing(_connect(db)) as connection, connection:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        if tables:
+            if not reset:
+                return
+            connection.executescript(_DROP_SCHEMA)
         connection.executescript(_SCHEMA)
         policy = payload.get("policy")
         if policy is not None:
@@ -214,7 +232,7 @@ def create_app(
     @api.post("/_reseed")
     def reseed() -> dict[str, str]:
         faults.clear()
-        seed_database(resolved_db, seed_path)
+        seed_database(resolved_db, seed_path, reset=True)
         return {"status": "reseeded"}
 
     @api.get("/policy")
@@ -279,6 +297,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="Idempotency-Key header is required.")
 
         with closing(_connect(resolved_db)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
             payment = connection.execute(
                 "SELECT payment_id, amount_cents, refunded_cents FROM payments "
                 "WHERE payment_id = ?",
