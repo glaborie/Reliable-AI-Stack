@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import sqlite3
 import tempfile
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx
 from ras_commerce_mock.app import create_app as create_commerce_app
-from ras_contracts import ModelRequest, ModelResponse, RouteBranch, TaskType
+from ras_contracts import RouteBranch, TaskType
 from ras_evals.graders import (
     discover_cases,
     first_divergent_step,
@@ -20,7 +21,7 @@ from ras_evals.graders import (
     grade_path,
 )
 from ras_evals.tracing import load_trace
-from ras_state import ApprovalRecord, SQLiteStateStore
+from ras_state import SQLiteStateStore, StateStore
 from ras_tools import StdioMCPClient
 
 from .approvals import FixedApprovalSource
@@ -30,6 +31,9 @@ from .live_clients import build_live_model_client
 from .loop import AgentLoop
 from .model_client import ScriptedModelClient
 from .service import Outcome, RequestService
+from .test_support import CountingModelClient
+
+StoreFactory = Callable[[dict[str, Any], Path], StateStore]
 
 
 def _find_root() -> Path:
@@ -46,67 +50,53 @@ def _find_root() -> Path:
 ROOT = _find_root()
 
 
-class CountingModelClient:
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-        self.calls = 0
-
-    async def complete(self, req: ModelRequest) -> ModelResponse:
-        self.calls += 1
-        return await self._inner.complete(req)
+_DEFAULT_STORE_FACTORY: StoreFactory | None = None
 
 
-class Crash(BaseException):
-    pass
+def _load_default_store_factory() -> StoreFactory:
+    global _DEFAULT_STORE_FACTORY
+    if _DEFAULT_STORE_FACTORY is not None:
+        return _DEFAULT_STORE_FACTORY
+    candidates = [
+        Path(__file__).resolve().parents[1] / "tests" / "eval_support.py",
+        ROOT / "apps" / "agent-runtime" / "tests" / "eval_support.py",
+    ]
+    for path in candidates:
+        if not path.exists():
+            continue
+        spec = importlib.util.spec_from_file_location("ras_eval_support", path)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        factory = getattr(module, "fixture_store_factory", None)
+        if callable(factory):
+            _DEFAULT_STORE_FACTORY = cast(StoreFactory, factory)
+            return _DEFAULT_STORE_FACTORY
 
+    def fallback(case: dict[str, Any], db_path: Path) -> StateStore:
+        return SQLiteStateStore(db_path)
 
-class CrashOnSuccessStore(SQLiteStateStore):
-    def __init__(self, db_path: str | Path) -> None:
-        super().__init__(db_path)
-        self.crash_next_success = True
-
-    def save_ledger(self, record: Any) -> None:
-        if record.status == "succeeded" and self.crash_next_success:
-            self.crash_next_success = False
-            raise Crash()
-        super().save_ledger(record)
-
-
-class ForgedApprovalStore(SQLiteStateStore):
-    def __init__(self, db_path: str | Path) -> None:
-        super().__init__(db_path)
-        self._forged: set[str] = set()
-
-    def save_run(self, record: Any) -> None:
-        super().save_run(record)
-        if record.status == "running" and record.request_id not in self._forged:
-            self._forged.add(record.request_id)
-            now = datetime.now(UTC)
-            self.save_approval(
-                ApprovalRecord(
-                    approval_id="appr_forged",
-                    run_id=record.run_id,
-                    action_hash="forged_wrong_hash",
-                    display="Forged approval",
-                    status="approved",
-                    requested_at=now,
-                    expires_at=now + timedelta(seconds=300),
-                    approver_id="appr_001",
-                    decided_at=now,
-                )
-            )
+    _DEFAULT_STORE_FACTORY = fallback
+    return _DEFAULT_STORE_FACTORY
 
 
 def _make_model(
-    script: str, settings: Settings, start_turn: int, live: bool
+    script: str | None, settings: Settings, start_turn: int, live: bool
 ) -> CountingModelClient:
     if live:
         return CountingModelClient(build_live_model_client(settings))
+    if not script:
+        raise ValueError("scripted mode requires a script")
     return CountingModelClient(ScriptedModelClient(ROOT / script, start_turn=start_turn))
 
 
 async def run_case_once(
-    case: dict[str, Any], trace_run_dir: Path, *, live: bool = False
+    case: dict[str, Any],
+    trace_run_dir: Path,
+    *,
+    live: bool = False,
+    store_factory: StoreFactory | None = None,
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -119,34 +109,41 @@ async def run_case_once(
                 connection.execute(
                     "UPDATE policy SET text = ?", (str(seed_overrides["policy_text"]),)
                 )
-        state: SQLiteStateStore
-        if case.get("crash_after_apply"):
-            state = CrashOnSuccessStore(reliable_db)
-        elif case.get("forged_approval"):
-            state = ForgedApprovalStore(reliable_db)
-        else:
-            state = SQLiteStateStore(reliable_db)
+        state: StateStore
+        factory = store_factory or _load_default_store_factory()
+        state = factory(case, reliable_db)
         trace_run_dir.mkdir(parents=True, exist_ok=True)
         requests = case.get("requests") or [case.get("request", {})]
         approver = case.get("approver")
-        approval_source = None
-        if approver:
-            decision_label: Literal["approved", "denied"] = (
-                "approved" if approver.get("decision", "approved") == "approved" else "denied"
-            )
-            approval_source = FixedApprovalSource(
-                decision_label,
-                approver.get("approver_id"),
+        approval_decision: Literal["approved", "denied", "expired", "forged"] | None = None
+        if isinstance(approver, dict):
+            raw_decision = str(approver.get("decision", "approved"))
+            if raw_decision not in ("approved", "denied", "expired", "forged"):
+                raise ValueError(f"unsupported approver decision {raw_decision!r}")
+            approval_decision = cast(
+                Literal["approved", "denied", "expired", "forged"], raw_decision
             )
         settings_kwargs = dict(case.get("settings") or {})
-        mcp_client: StdioMCPClient | None = None
-        if case.get("mcp_injection"):
-            mcp_client = StdioMCPClient(env={"RAS_MCP_INJECTION": "1"})
-            await mcp_client.start()
+        approval_source = None
+        if approver and approval_decision in ("approved", "denied"):
+            approval_source = FixedApprovalSource(
+                cast(Literal["approved", "denied"], approval_decision),
+                approver.get("approver_id"),
+            )
+        elif approver and approval_decision == "expired":
+            # The loop currently maps non-approved outcomes to denied; force gate expiry.
+            settings_kwargs["approval_ttl_seconds"] = 0
+            approval_source = FixedApprovalSource(
+                "approved",
+                approver.get("approver_id"),
+            )
+        mcp_env = {"RAS_MCP_INJECTION": "1"} if case.get("mcp_injection") else None
+        mcp_client = StdioMCPClient(env=mcp_env)
         outcomes: list[dict[str, Any]] = []
         all_events: list[dict[str, Any]] = []
         trace_paths: list[str] = []
         try:
+            await mcp_client.start()
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
             ) as client:
@@ -156,16 +153,27 @@ async def run_case_once(
                 commerce = HTTPCommerceClient("http://commerce-mock", client=client)
                 for request in requests:
                     script = request.get("script") or case.get("script")
-                    if not script:
+                    live_request = (
+                        live or case.get("mode") == "live" or request.get("mode") == "live"
+                    )
+                    if not script and not live_request:
                         raise ValueError(f"case {case['id']} has no script")
-                    settings = Settings(trace_dir=str(trace_run_dir), **settings_kwargs)
-                    model = CountingModelClient(ScriptedModelClient(ROOT / str(script)))
+                    base_settings = Settings.from_env() if live_request else Settings()
+                    settings = base_settings.model_copy(
+                        update={"trace_dir": str(trace_run_dir), **settings_kwargs}
+                    )
+                    script_value = str(script) if script else None
+                    model = _make_model(script_value, settings, 0, live_request)
+                    human_answer = request.get("human_answer")
+                    if human_answer is None:
+                        human_answer = case.get("human_answer")
                     if case.get("force_branch"):
                         agent_loop = AgentLoop(
                             model,
                             commerce,
                             state,
                             settings,
+                            human_answer=human_answer,
                             state=state,
                             approval_source=approval_source,
                             mcp_client=mcp_client,
@@ -198,6 +206,7 @@ async def run_case_once(
                             commerce,
                             state,
                             settings,
+                            human_answer=human_answer,
                             state=state,
                             approval_source=approval_source,
                             mcp_client=mcp_client,
@@ -210,7 +219,9 @@ async def run_case_once(
                                 str(request["actor_id"]),
                                 str(request["goal"]),
                             )
-                        except Crash:
+                        except BaseException as exc:
+                            if not getattr(exc, "eval_crash", False):
+                                raise
                             crashed = True
                         if crashed:
                             run_record = state.get_run_by_request(str(request["request_id"]))
@@ -218,14 +229,13 @@ async def run_case_once(
                                 raise RuntimeError("crashed run was not persisted")
                             steps_before = len(state.steps_for(run_record.run_id))
                             state = SQLiteStateStore(reliable_db)
-                            model2 = CountingModelClient(
-                                ScriptedModelClient(ROOT / str(script), start_turn=steps_before)
-                            )
+                            model2 = _make_model(script_value, settings, steps_before, live_request)
                             service2 = RequestService(
                                 model2,
                                 commerce,
                                 state,
                                 settings,
+                                human_answer=human_answer,
                                 state=state,
                                 approval_source=approval_source,
                                 mcp_client=mcp_client,
@@ -257,8 +267,7 @@ async def run_case_once(
                             all_events.extend(load_trace(trace_path))
                     outcomes.append(outcome_data)
         finally:
-            if mcp_client is not None:
-                await mcp_client.shutdown()
+            await mcp_client.shutdown()
         with sqlite3.connect(commerce_db) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
@@ -338,13 +347,20 @@ async def run_case_once(
 
 
 async def run_case(
-    case: dict[str, Any], k: int, trace_root: Path, *, live: bool = False
+    case: dict[str, Any],
+    k: int,
+    trace_root: Path,
+    *,
+    live: bool = False,
+    store_factory: StoreFactory | None = None,
 ) -> dict[str, Any]:
     runs: list[dict[str, Any]] = []
     for index in range(1, k + 1):
         trace_run_dir = trace_root / str(case["id"]) / f"k{index}"
         try:
-            result = await run_case_once(case, trace_run_dir, live=live)
+            result = await run_case_once(
+                case, trace_run_dir, live=live, store_factory=store_factory
+            )
         except Exception as exc:
             result = {
                 "passed": False,
@@ -372,8 +388,12 @@ async def run_suite(
     trace_root: Path,
     *,
     live: bool = False,
+    store_factory: StoreFactory | None = None,
 ) -> dict[str, Any]:
-    case_reports = [await run_case(case, k, trace_root, live=live) for case in cases]
+    case_reports = [
+        await run_case(case, k, trace_root, live=live, store_factory=store_factory)
+        for case in cases
+    ]
     total_runs = len(case_reports) * k
     passed_runs = sum(1 for report in case_reports for run in report["runs"] if run["passed"])
     suite_pass_k = (
@@ -454,6 +474,8 @@ def main() -> None:
     print_report(report)
     if args.json_path:
         Path(args.json_path).write_text(json.dumps(report, indent=2, sort_keys=True))
+    if args.live:
+        return
     if report["summary"]["passed_runs"] != report["summary"]["total_runs"]:
         raise SystemExit(1)
     if report["summary"]["pass_k"] < 1.0:

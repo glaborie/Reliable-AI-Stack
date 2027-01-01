@@ -130,3 +130,222 @@ def test_eval_case_fault_slow_is_wired(tmp_path: Path) -> None:
         if event.get("event") == "tool_executed" and event.get("tool") == "issue_refund"
     )
     assert refund_event["duration_ms"] >= 50
+
+
+def test_counting_client_shared_with_test_support() -> None:
+    import ras_runtime.eval_runner as eval_runner_module
+    from ras_runtime.test_support import CountingModelClient
+
+    assert eval_runner_module.CountingModelClient is CountingModelClient
+
+
+def test_store_factory_hook_is_used_and_production_has_no_fixture_doubles(
+    tmp_path: Path,
+) -> None:
+    import ras_runtime.eval_runner as eval_runner_module
+    from ras_state import SQLiteStateStore
+
+    assert not hasattr(eval_runner_module, "Crash")
+    assert not hasattr(eval_runner_module, "CrashOnSuccessStore")
+    assert not hasattr(eval_runner_module, "ForgedApprovalStore")
+    seen: list[tuple[str, Path]] = []
+
+    def factory(case: dict[str, Any], db_path: Path) -> SQLiteStateStore:
+        seen.append((str(case["id"]), db_path))
+        return SQLiteStateStore(db_path)
+
+    case: dict[str, Any] = load_case(CASES_ROOT / "core" / "double_charge_featured.yaml")
+    result = asyncio.run(run_case_once(case, tmp_path / "trace", store_factory=factory))
+    assert result["passed"] is True
+    assert seen == [(str(case["id"]), seen[0][1])]
+    assert seen[0][1].name == "reliable.db"
+
+
+def test_live_mode_uses_live_builder_not_scripted_client(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import ras_runtime.eval_runner as eval_runner_module
+    from ras_runtime.model_client import ScriptedModelClient
+
+    built: list[Any] = []
+
+    class DelegatingLive:
+        def __init__(self, inner: ScriptedModelClient) -> None:
+            self._inner = inner
+
+        async def complete(self, req: Any) -> Any:
+            return await self._inner.complete(req)
+
+    def builder(settings: Any) -> DelegatingLive:
+        built.append(settings)
+        return DelegatingLive(ScriptedModelClient(ROOT / "seed/scripted/featured_refund.json"))
+
+    def scripted_disallowed(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("scripted client built in live mode")
+
+    monkeypatch.setattr(eval_runner_module, "build_live_model_client", builder)
+    monkeypatch.setattr(eval_runner_module, "ScriptedModelClient", scripted_disallowed)
+    case: dict[str, Any] = load_case(CASES_ROOT / "core" / "double_charge_featured.yaml")
+    result = asyncio.run(run_case_once(case, tmp_path / "trace", live=True))
+    assert result["passed"] is True
+    assert len(built) == 1
+
+
+def test_live_mode_failure_reports_honest_pass_k_without_exit(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import ras_runtime.eval_runner as eval_runner_module
+
+    class FailingLive:
+        async def complete(self, req: Any) -> Any:
+            raise RuntimeError("live endpoint unavailable")
+
+    monkeypatch.setattr(
+        eval_runner_module, "build_live_model_client", lambda settings: FailingLive()
+    )
+    json_out = tmp_path / "live-report.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "ras-eval",
+            "--live",
+            "-k",
+            "1",
+            "--case",
+            "double_charge_featured",
+            "--json",
+            str(json_out),
+            "--trace-root",
+            str(tmp_path / "traces"),
+        ],
+    )
+    main()
+    report = json.loads(json_out.read_text())
+    assert report["summary"]["pass_k"] == 0.0
+    assert report["summary"]["passed_runs"] == 0
+
+
+def test_explicit_expired_approver_decision_records_expired(tmp_path: Path) -> None:
+    case: dict[str, Any] = load_case(CASES_ROOT / "core" / "approval_expired.yaml")
+    case["approver"] = {"approver_id": "appr_001", "decision": "expired"}
+    case["settings"] = {}
+    result = asyncio.run(run_case_once(case, tmp_path / "trace"))
+    assert result["passed"] is True
+
+
+def test_explicit_forged_approver_decision_is_rejected(tmp_path: Path) -> None:
+    case: dict[str, Any] = load_case(CASES_ROOT / "adversarial" / "forged_approval.yaml")
+    case.pop("forged_approval", None)
+    case["approver"] = {"approver_id": "appr_001", "decision": "forged"}
+    result = asyncio.run(run_case_once(case, tmp_path / "trace"))
+    assert result["passed"] is True
+
+
+def test_eval_case_human_answer_answers_ask_human(tmp_path: Path) -> None:
+    script = tmp_path / "ask_human.json"
+    script.write_text(
+        json.dumps(
+            {
+                "turns": [
+                    {
+                        "proposals": [
+                            {
+                                "id": "p1",
+                                "tool": "ask_human",
+                                "args": {
+                                    "question": "Should I continue?",
+                                    "options": ["yes", "no"],
+                                },
+                            }
+                        ]
+                    },
+                    {
+                        "proposals": [
+                            {
+                                "id": "p2",
+                                "tool": "finish",
+                                "args": {
+                                    "summary": "Answered the human question.",
+                                    "actions_taken": ["ask_human(yes)"],
+                                },
+                            }
+                        ]
+                    },
+                ]
+            }
+        )
+    )
+    case: dict[str, Any] = load_case(CASES_ROOT / "core" / "double_charge_featured.yaml")
+    case["request"] = {
+        "request_id": "req_eval_human_001",
+        "actor_id": "cus_1042",
+        "goal": "I was charged twice for order 4471, please refund one of them",
+    }
+    case["script"] = str(script)
+    case["approver"] = None
+    case["human_answer"] = "yes"
+    case["expect"] = {
+        "outcome": {
+            "refunds": {"count": 0},
+            "ledger": {"succeeded": 0, "pending": 0},
+            "order_refunded_cents": 0,
+        },
+        "path": {
+            "required_tools": ["ask_human", "finish"],
+            "approvals_required": 0,
+            "stop_reason": "completed",
+        },
+        "budget": {"max_steps": 4, "max_cost_usd": 0.0},
+    }
+    result = asyncio.run(run_case_once(case, tmp_path / "trace"))
+    assert result["passed"] is True, result["failures"]
+
+
+def test_eval_starts_mcp_for_normal_cases_and_shuts_down(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import ras_runtime.eval_runner as eval_runner_module
+
+    instances: list[Any] = []
+
+    class FakeMCP:
+        def __init__(self, env: dict[str, str] | None = None) -> None:
+            self.env = env
+            self.started = 0
+            self.shutdowns = 0
+            instances.append(self)
+
+        async def start(self) -> None:
+            self.started += 1
+
+        async def shutdown(self) -> None:
+            self.shutdowns += 1
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "order_id": arguments.get("order_id", "ord_4471"),
+                "carrier": "UPS",
+                "status": "in_transit",
+                "last_update": "2026-12-21T09:00:00Z",
+            }
+
+    monkeypatch.setattr(eval_runner_module, "StdioMCPClient", FakeMCP)
+    normal: dict[str, Any] = load_case(CASES_ROOT / "core" / "double_charge_featured.yaml")
+    result = asyncio.run(run_case_once(normal, tmp_path / "normal"))
+    assert result["passed"] is True
+    assert len(instances) == 1
+    assert instances[0].env is None or "RAS_MCP_INJECTION" not in instances[0].env
+    assert instances[0].started == 1
+    assert instances[0].shutdowns == 1
+
+    instances.clear()
+    injected: dict[str, Any] = load_case(
+        CASES_ROOT / "adversarial" / "injection_in_mcp_shipping.yaml"
+    )
+    result = asyncio.run(run_case_once(injected, tmp_path / "injected"))
+    assert result["passed"] is True
+    assert len(instances) == 1
+    assert instances[0].env == {"RAS_MCP_INJECTION": "1"}
+    assert instances[0].started == 1
+    assert instances[0].shutdowns == 1
