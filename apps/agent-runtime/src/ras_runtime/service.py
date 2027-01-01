@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import contextlib
+import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
 
 import httpx
 from ras_contracts import (
@@ -20,17 +26,42 @@ from ras_contracts import (
 from ras_state import ApprovalSource, LedgerExecutor, RunRecord, StateStore
 from ras_tools import TOOL_SPECS, ToolExecutor, WriteContext
 
+from . import dlp
+from .budget import (
+    BudgetDecision,
+    BudgetLimit,
+    BudgetManager,
+    BudgetPolicy,
+    SQLiteBudgetLedger,
+)
 from .commerce import CommerceClient, CommerceError, OrderNotFound
 from .config import Settings
+from .dlp import DLPFinding, DLPPolicy
 from .events import EventSink
-from .gate import scoped_credentials_for
+from .gate import PolicyConfig, scoped_credentials_for
+from .guardrails import GuardrailConfig, GuardrailPipeline, GuardrailResult
 from .loop import AgentLoop, MCPToolClient, RunResult
+from .observability import (
+    MetricsRegistry,
+    SpanRecorder,
+    clear_log_context,
+    log_event,
+    set_log_context,
+)
 from .router import Router
+from .semantic import (
+    SAFE_CACHE_METHODS,
+    SemanticCache,
+    SemanticRouter,
+    SQLiteSemanticCache,
+)
 from .store import Store
 from .tracing import RunTracer
 
 _ORD_ID = re.compile(r"\bord_\d+\b", re.IGNORECASE)
 _ORDER_NUMBER = re.compile(r"\border\s*#?\s*(\d+)\b", re.IGNORECASE)
+
+logger = logging.getLogger("ras_runtime.service")
 
 
 def extract_order_id(goal: str) -> str | None:
@@ -65,6 +96,100 @@ class Outcome:
         return self.trace_run_id
 
 
+SemanticCacheLike = SemanticCache | SQLiteSemanticCache
+
+
+def _opt_limit(
+    cost_usd: Decimal | None, tokens: int | None, requests: int | None
+) -> BudgetLimit | None:
+    if cost_usd is None and tokens is None and requests is None:
+        return None
+    return BudgetLimit(cost_usd=cost_usd, tokens=tokens, requests=requests)
+
+
+def build_budget_policy(settings: Settings) -> BudgetPolicy | None:
+    actor_daily = _opt_limit(
+        settings.actor_daily_cost_usd,
+        settings.actor_daily_tokens,
+        settings.actor_daily_requests,
+    )
+    actor_monthly = _opt_limit(
+        settings.actor_monthly_cost_usd,
+        settings.actor_monthly_tokens,
+        settings.actor_monthly_requests,
+    )
+    tenant_daily = _opt_limit(
+        settings.tenant_daily_cost_usd,
+        settings.tenant_daily_tokens,
+        settings.tenant_daily_requests,
+    )
+    tenant_monthly = _opt_limit(
+        settings.tenant_monthly_cost_usd,
+        settings.tenant_monthly_tokens,
+        settings.tenant_monthly_requests,
+    )
+    global_daily = _opt_limit(
+        settings.global_daily_cost_usd,
+        settings.global_daily_tokens,
+        settings.global_daily_requests,
+    )
+    global_monthly = _opt_limit(
+        settings.global_monthly_cost_usd,
+        settings.global_monthly_tokens,
+        settings.global_monthly_requests,
+    )
+    if all(
+        limit is None
+        for limit in (
+            actor_daily,
+            actor_monthly,
+            tenant_daily,
+            tenant_monthly,
+            global_daily,
+            global_monthly,
+        )
+    ):
+        return None
+    return BudgetPolicy(
+        actor_daily=actor_daily or BudgetLimit(),
+        actor_monthly=actor_monthly or BudgetLimit(),
+        tenant_daily=tenant_daily or BudgetLimit(),
+        tenant_monthly=tenant_monthly or BudgetLimit(),
+        global_daily=global_daily,
+        global_monthly=global_monthly,
+    )
+
+
+def build_budget_manager(settings: Settings) -> BudgetManager | None:
+    policy = build_budget_policy(settings)
+    if policy is None:
+        return None
+    return BudgetManager(SQLiteBudgetLedger(Path(settings.db_path), policy))
+
+
+def _unrouted_route() -> Route:
+    return Route(
+        branch=RouteBranch.agent,
+        task_type=TaskType.unspecified,
+        method="fallback",
+        confidence=0.0,
+        rule_id=None,
+    )
+
+
+def _budget_detail(decision: BudgetDecision) -> str:
+    remaining = json.dumps(decision.remaining, sort_keys=True)
+    return f"budget_exceeded code={decision.code} remaining={remaining}"
+
+
+def _outcome_usage(outcome: Outcome) -> tuple[Decimal, int]:
+    if outcome.run is None:
+        return Decimal("0"), 0
+    cost = sum((step.cost_usd for step in outcome.run.steps), Decimal("0"))
+    tokens = sum(step.tokens_in + step.tokens_out for step in outcome.run.steps)
+    return cost, tokens
+
+
 class RequestService:
     def __init__(
         self,
@@ -78,15 +203,31 @@ class RequestService:
         approval_source: ApprovalSource | None = None,
         mcp_client: MCPToolClient | None = None,
         router_model_client: ModelClient | None = None,
+        *,
+        policy_config: PolicyConfig | None = None,
+        metrics: MetricsRegistry | None = None,
+        span_recorder: SpanRecorder | None = None,
+        guardrails: GuardrailPipeline | None = None,
+        dlp_policy: DLPPolicy | None = None,
+        budget: BudgetManager | None = None,
+        semantic_cache: SemanticCacheLike | None = None,
+        semantic_router: SemanticRouter | None = None,
     ) -> None:
         self._model_client = model_client
         self._commerce = commerce
+        self._store = store
         self._settings = settings
         self._sink = sink
+        self._human_answer = human_answer
+        self._approval_source = approval_source
+        self._mcp_client = mcp_client
         self._state = state if state is not None else store
+        self._loop: AgentLoop | None = None
+        self._policy = policy_config or PolicyConfig.from_settings(settings)
         self._router = Router(
             router_model_client if router_model_client is not None else model_client,
             settings,
+            semantic_router=semantic_router,
         )
         self._ledger = LedgerExecutor(
             self._state,
@@ -94,19 +235,278 @@ class RequestService:
             pending_ttl_seconds=settings.ledger_pending_ttl_seconds,
         )
         self._executor = ToolExecutor(commerce, self._state, self._ledger, mcp_client)
-        self._loop = AgentLoop(
-            model_client,
-            commerce,
-            store,
-            settings,
-            human_answer=human_answer,
-            sink=sink,
-            state=state,
-            approval_source=approval_source,
-            mcp_client=mcp_client,
+
+        if dlp_policy is not None:
+            self._dlp_policy: DLPPolicy | None = dlp_policy
+        elif settings.dlp_enabled:
+            self._dlp_policy = DLPPolicy(enabled=True)
+        else:
+            self._dlp_policy = None
+
+        if guardrails is not None:
+            self._guardrails: GuardrailPipeline | None = guardrails
+        elif settings.guardrails_enabled:
+            pipeline_dlp = self._dlp_policy or DLPPolicy(enabled=False)
+            self._guardrails = GuardrailPipeline(GuardrailConfig(dlp_policy=pipeline_dlp))
+        else:
+            self._guardrails = None
+
+        self._budget = budget if budget is not None else build_budget_manager(settings)
+        self._metrics = (
+            metrics
+            if metrics is not None
+            else (MetricsRegistry() if settings.metrics_enabled else None)
+        )
+        self._spans = (
+            span_recorder
+            if span_recorder is not None
+            else (SpanRecorder() if settings.metrics_enabled else None)
+        )
+
+        if semantic_cache is not None:
+            self._cache: SemanticCacheLike | None = semantic_cache
+        elif settings.semantic_cache_enabled:
+            cache_kwargs: dict[str, Any] = {
+                "max_entries": settings.semantic_cache_max_entries,
+                "ttl_seconds": settings.semantic_cache_ttl_seconds,
+                "similarity_threshold": settings.semantic_cache_threshold,
+            }
+            if settings.semantic_cache_db:
+                self._cache = SQLiteSemanticCache(Path(settings.semantic_cache_db), **cache_kwargs)
+            else:
+                self._cache = SemanticCache(**cache_kwargs)
+        else:
+            self._cache = None
+
+        loop_kwargs: dict[str, Any] = {}
+        if self._metrics is not None:
+            loop_kwargs["metrics"] = self._metrics
+        if self._spans is not None:
+            loop_kwargs["span_recorder"] = self._spans
+        if self._guardrails is not None:
+            loop_kwargs["guardrails"] = self._guardrails
+        if self._dlp_policy is not None:
+            loop_kwargs["dlp_policy"] = self._dlp_policy
+        self._loop_feature_kwargs = loop_kwargs
+
+    def _get_loop(self) -> AgentLoop:
+        if self._loop is None:
+            self._loop = AgentLoop(
+                self._model_client,
+                self._commerce,
+                self._store,
+                self._settings,
+                human_answer=self._human_answer,
+                sink=self._sink,
+                state=self._state,
+                approval_source=self._approval_source,
+                mcp_client=self._mcp_client,
+                **self._loop_feature_kwargs,
+            )
+        return self._loop
+
+    def _log(self, event: str, **fields: Any) -> None:
+        log_event(logger, event, **fields)
+
+    def _record_budget_decision(self, decision: BudgetDecision, phase: str) -> None:
+        if self._metrics is not None:
+            self._metrics.budget_decision(decision.allowed, decision.code)
+        self._log(
+            "budget_decision",
+            phase=phase,
+            allowed=decision.allowed,
+            code=decision.code,
+        )
+
+    def _record_dlp_findings(self, findings: tuple[DLPFinding, ...], kind: str) -> None:
+        if not findings:
+            return
+        counts: dict[str, int] = {}
+        for finding in findings:
+            counts[finding.category] = counts.get(finding.category, 0) + 1
+        if self._metrics is not None:
+            self._metrics.guardrail("redact", kind)
+            self._metrics.dlp_redactions(categories=counts)
+        self._log("dlp_redacted", kind=kind, categories=sorted(counts))
+
+    def _record_guardrail(self, result: GuardrailResult, kind: str) -> None:
+        if self._metrics is not None:
+            self._metrics.guardrail(result.action, kind)
+            counts: dict[str, int] = {}
+            for finding in result.findings:
+                if finding.category.startswith("dlp:"):
+                    category = finding.category.split(":", 1)[1]
+                    counts[category] = counts.get(category, 0) + 1
+            if counts:
+                self._metrics.dlp_redactions(categories=counts)
+        self._log(
+            "guardrail_decision",
+            kind=kind,
+            action=result.action,
+            code=result.code,
+        )
+
+    def _guard_input(self, goal: str) -> tuple[str, str | None]:
+        if self._guardrails is not None:
+            result = self._guardrails.check_input(goal)
+            self._record_guardrail(result, "input")
+            if not result.allowed:
+                return goal, result.code
+            return str(result.sanitized), None
+        if self._dlp_policy is not None and self._dlp_policy.enabled:
+            redaction = dlp.redact_text(goal, self._dlp_policy)
+            if redaction.findings:
+                self._record_dlp_findings(redaction.findings, "input")
+            return redaction.redacted, None
+        return goal, None
+
+    def _guard_output(self, answer: str) -> tuple[str, str | None]:
+        if self._guardrails is not None:
+            result = self._guardrails.check_output(answer)
+            self._record_guardrail(result, "output")
+            if not result.allowed:
+                return "", result.code
+            return str(result.sanitized), None
+        if self._dlp_policy is not None and self._dlp_policy.enabled:
+            redaction = dlp.redact_text(answer, self._dlp_policy)
+            if redaction.findings:
+                self._record_dlp_findings(redaction.findings, "output")
+            return redaction.redacted, None
+        return answer, None
+
+    def _cache_scope(self, actor_id: str) -> tuple[str, ...]:
+        return (actor_id, self._settings.tenant_id)
+
+    def _cache_lookup(self, goal: str, actor_id: str) -> dict[str, Any] | None:
+        if self._cache is None:
+            return None
+        value = self._cache.get(
+            goal,
+            self._cache_scope(actor_id),
+            policy_version=self._policy.policy_version,
+        )
+        hit = value is not None
+        if self._metrics is not None:
+            self._metrics.semantic_cache(hit)
+        self._log("semantic_cache", result="hit" if hit else "miss")
+        if isinstance(value, dict):
+            return value
+        return None
+
+    def _cache_store(
+        self,
+        goal: str,
+        actor_id: str,
+        route: Route,
+        answer: str,
+        detail: str | None,
+    ) -> None:
+        if self._cache is None or route.branch.value not in SAFE_CACHE_METHODS:
+            return
+        value = {
+            "route": route.model_dump(mode="json"),
+            "stop_reason": StopReason.completed.value,
+            "answer": answer,
+            "detail": detail,
+        }
+        self._cache.put(
+            goal,
+            self._cache_scope(actor_id),
+            value,
+            policy_version=self._policy.policy_version,
         )
 
     async def handle(self, request_id: str, actor_id: str, goal: str) -> Outcome:
+        set_log_context(
+            request_id=request_id,
+            actor_id=actor_id,
+            tenant_id=self._settings.tenant_id,
+        )
+        try:
+            with contextlib.ExitStack() as stack:
+                span = (
+                    stack.enter_context(
+                        self._spans.span(
+                            "request",
+                            attributes={"request_id": request_id, "actor_id": actor_id},
+                        )
+                    )
+                    if self._spans is not None
+                    else None
+                )
+                outcome = await self._handle(request_id, actor_id, goal)
+                if span is not None:
+                    span.set_attribute("branch", outcome.route.branch.value)
+                    span.set_attribute("task_type", outcome.route.task_type.value)
+                    if outcome.stop_reason is not None:
+                        span.set_attribute("stop_reason", outcome.stop_reason.value)
+                if self._budget is not None and outcome.stop_reason != StopReason.budget_exceeded:
+                    cost, tokens = _outcome_usage(outcome)
+                    decision = self._budget.record(
+                        actor_id,
+                        self._settings.tenant_id,
+                        cost_usd=cost,
+                        tokens=tokens,
+                    )
+                    self._record_budget_decision(decision, "record")
+                if self._metrics is not None:
+                    label = (
+                        outcome.stop_reason.value
+                        if outcome.stop_reason is not None
+                        else "awaiting_approval"
+                    )
+                    self._metrics.record_request(
+                        outcome.route.branch.value,
+                        outcome.route.task_type.value,
+                        label,
+                    )
+                self._log(
+                    "request_completed",
+                    branch=outcome.route.branch.value,
+                    task_type=outcome.route.task_type.value,
+                    stop_reason=(
+                        outcome.stop_reason.value if outcome.stop_reason is not None else None
+                    ),
+                )
+                return outcome
+        finally:
+            clear_log_context()
+
+    async def _handle(self, request_id: str, actor_id: str, goal: str) -> Outcome:
+        if self._budget is not None:
+            decision = self._budget.preflight(actor_id, self._settings.tenant_id)
+            self._record_budget_decision(decision, "preflight")
+            if not decision.allowed:
+                return Outcome(
+                    request_id,
+                    _unrouted_route(),
+                    StopReason.budget_exceeded,
+                    detail=_budget_detail(decision),
+                )
+        goal, blocked_detail = self._guard_input(goal)
+        if blocked_detail is not None:
+            return Outcome(
+                request_id,
+                _unrouted_route(),
+                StopReason.guardrail_blocked,
+                detail=blocked_detail,
+            )
+        cached = self._cache_lookup(goal, actor_id)
+        if cached is not None:
+            try:
+                cached_route = Route.model_validate(cached["route"])
+                cached_stop = StopReason(str(cached["stop_reason"]))
+            except (KeyError, ValueError):
+                cached = None
+            else:
+                return Outcome(
+                    request_id,
+                    cached_route,
+                    cached_stop,
+                    answer=(str(cached["answer"]) if cached.get("answer") is not None else None),
+                    detail=(str(cached["detail"]) if cached.get("detail") is not None else None),
+                )
+
         routed = await self._router.route(goal)
         route = routed.route
         latency_ms = routed.latency_ms
@@ -122,6 +522,29 @@ class RequestService:
                     "latency_ms": latency_ms,
                 }
             )
+        if self._metrics is not None:
+            self._metrics.inc(
+                "ras_routes_total",
+                labels={
+                    "method": route.method,
+                    "branch": route.branch.value,
+                    "task_type": route.task_type.value,
+                },
+            )
+            self._metrics.observe(
+                "ras_route_latency_ms",
+                latency_ms,
+                labels={"method": route.method},
+            )
+        self._log(
+            "route_decided",
+            branch=route.branch.value,
+            task_type=route.task_type.value,
+            method=route.method,
+            rule_id=route.rule_id,
+            confidence=route.confidence,
+            latency_ms=latency_ms,
+        )
         if route.branch == RouteBranch.human:
             now = datetime.now(UTC)
             self._state.add_memory(
@@ -148,40 +571,78 @@ class RequestService:
             )
         if route.branch == RouteBranch.direct_answer:
             answer, detail = await self._direct_answer(request_id, actor_id, goal)
-            stop = StopReason.error if detail is not None else StopReason.completed
+            checked_answer, blocked = self._guard_output(answer)
+            if blocked is not None:
+                stop = StopReason.guardrail_blocked
+                detail = blocked
+                outcome_answer: str | None = None
+            else:
+                stop = StopReason.error if detail is not None else StopReason.completed
+                outcome_answer = checked_answer
             trace_run_id = self._trace_non_agent(
                 request_id, actor_id, goal, route, latency_ms, stop, detail
             )
+            if stop == StopReason.completed and outcome_answer is not None:
+                self._cache_store(goal, actor_id, route, outcome_answer, detail)
             return Outcome(
                 request_id,
                 route,
                 stop,
-                answer=answer,
+                answer=outcome_answer,
                 detail=detail,
                 trace_run_id=trace_run_id,
             )
         if route.branch == RouteBranch.fixed_workflow:
             answer = await self._fixed_workflow(route.task_type, goal)
-            stop = StopReason.completed
+            checked_answer, blocked = self._guard_output(answer)
+            if blocked is not None:
+                stop = StopReason.guardrail_blocked
+                detail = blocked
+                outcome_answer = None
+            else:
+                stop = StopReason.completed
+                detail = None
+                outcome_answer = checked_answer
             trace_run_id = self._trace_non_agent(
-                request_id, actor_id, goal, route, latency_ms, stop
+                request_id, actor_id, goal, route, latency_ms, stop, detail
             )
+            if stop == StopReason.completed and outcome_answer is not None:
+                self._cache_store(goal, actor_id, route, outcome_answer, detail)
             return Outcome(
                 request_id,
                 route,
                 stop,
-                answer=answer,
+                answer=outcome_answer,
+                detail=detail,
                 trace_run_id=trace_run_id,
             )
-        run = await self._loop.run(
-            request_id,
-            actor_id,
-            goal,
-            branch=route.branch,
-            task_type=route.task_type,
-            route=route,
-            route_latency_ms=latency_ms,
-        )
+        loop = self._get_loop()
+        if self._spans is not None:
+            with self._spans.span(
+                "run",
+                attributes={"request_id": request_id, "actor_id": actor_id},
+            ) as run_span:
+                run = await loop.run(
+                    request_id,
+                    actor_id,
+                    goal,
+                    branch=route.branch,
+                    task_type=route.task_type,
+                    route=route,
+                    route_latency_ms=latency_ms,
+                )
+                if run.stop_reason is not None:
+                    run_span.set_attribute("stop_reason", run.stop_reason.value)
+        else:
+            run = await loop.run(
+                request_id,
+                actor_id,
+                goal,
+                branch=route.branch,
+                task_type=route.task_type,
+                route=route,
+                route_latency_ms=latency_ms,
+            )
         return Outcome(
             request_id,
             route,

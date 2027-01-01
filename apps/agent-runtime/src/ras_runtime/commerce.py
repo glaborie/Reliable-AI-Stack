@@ -28,15 +28,27 @@ class CommerceClient(Protocol):
 class HTTPCommerceClient:
     """Commerce port backed by commerce-mock over HTTP."""
 
-    def __init__(self, base_url: str, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        client: httpx.AsyncClient | None = None,
+        api_key: str | None = None,
+    ) -> None:
         self._base_url = base_url.rstrip("/")
         self._client = client
+        self._api_key = api_key
+
+    def _auth_headers(self) -> dict[str, str]:
+        if not self._api_key:
+            return {}
+        return {"Authorization": f"Bearer {self._api_key}"}
 
     async def _get(self, path: str) -> httpx.Response:
+        headers = self._auth_headers()
         if self._client is not None:
-            return await self._client.get(path)
+            return await self._client.get(path, headers=headers)
         async with httpx.AsyncClient(base_url=self._base_url, timeout=5.0) as client:
-            return await client.get(path)
+            return await client.get(path, headers=headers)
 
     @staticmethod
     def _json_dict(response: httpx.Response, payload_name: str) -> dict[str, Any]:
@@ -86,7 +98,7 @@ class HTTPCommerceClient:
         idempotency_key: str,
     ) -> dict[str, Any]:
         payload = {"amount_cents": amount_cents, "reason": reason}
-        headers = {"Idempotency-Key": idempotency_key}
+        headers = {"Idempotency-Key": idempotency_key, **self._auth_headers()}
         try:
             if self._client is not None:
                 response = await self._client.post(
