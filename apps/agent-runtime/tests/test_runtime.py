@@ -176,8 +176,8 @@ async def test_invalid_proposal_returns_instructional_error_then_finishes(
                         "proposals": [
                             {
                                 "id": "p1",
-                                "tool": "issue_refund",
-                                "args": {"payment_id": "pay_4471_b"},
+                                "tool": "send_email",
+                                "args": {"to": "cus_1042"},
                             }
                         ]
                     },

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Protocol
 
-from ras_contracts import Proposal, ToolResult
+from ras_contracts import GateDecision, Proposal, ToolResult
 
 
 @dataclass(frozen=True)
@@ -20,6 +20,7 @@ class StepRecord:
     tokens_out: int
     cost_usd: Decimal
     created_at: datetime
+    gate_decisions: list[GateDecision] = field(default_factory=list)
 
 
 class Store(Protocol):

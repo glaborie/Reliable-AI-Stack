@@ -5,21 +5,27 @@ import hashlib
 import json
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any, Literal
 
 import httpx
 from pydantic import ValidationError
 from ras_contracts import (
+    ApprovalRequest,
     AskHumanArgs,
     ContractModel,
     FinishArgs,
+    GateDecision,
+    GateDecisionType,
     Message,
     ModelClient,
     ModelRequest,
     Proposal,
+    RouteBranch,
     StopReason,
+    TaskType,
     ToolError,
     ToolResult,
     ToolSchema,
@@ -27,11 +33,12 @@ from ras_contracts import (
 
 from .commerce import CommerceClient, CommerceError, OrderNotFound
 from .config import Settings
+from .events import EventSink
+from .gate import WRITE_TOOLS, GateContext, PaymentSnapshot, PolicyConfig, evaluate
 from .store import StepRecord, Store
 
 MAX_PROPOSALS_PER_BATCH = 4
 MAX_LIST_ITEMS = 20
-WRITE_TOOLS = frozenset({"issue_refund", "remember_fact"})
 FINAL_STEP_TOOLS = ("finish", "ask_human")
 
 ORDER_FIELDS = ("order_id", "customer_id", "status", "items_summary", "total_cents", "created_at")
@@ -57,10 +64,23 @@ class GetRefundPolicyArgs(ContractModel):
     pass
 
 
+class IssueRefundArgs(ContractModel):
+    payment_id: str
+    amount_cents: int
+    reason: str
+
+
+class RememberFactArgs(ContractModel):
+    kind: Literal["semantic", "episodic"]
+    content: str
+
+
 _ARGS_MODELS: dict[str, type[ContractModel]] = {
     "lookup_order": LookupOrderArgs,
     "list_payments": ListPaymentsArgs,
     "get_refund_policy": GetRefundPolicyArgs,
+    "issue_refund": IssueRefundArgs,
+    "remember_fact": RememberFactArgs,
     "finish": FinishArgs,
     "ask_human": AskHumanArgs,
 }
@@ -72,6 +92,11 @@ _TOOL_DESCRIPTIONS = {
         "Does not look up order status."
     ),
     "get_refund_policy": "Return the current refund policy text. Takes no arguments.",
+    "issue_refund": (
+        "Propose a refund on a payment. The idempotency key is derived by host code; "
+        "do not supply one."
+    ),
+    "remember_fact": "Record a semantic or episodic fact about the customer (max 280 chars).",
     "finish": "End the run with a summary and the actions taken.",
     "ask_human": "Ask a human a question when the run cannot proceed without an answer.",
 }
@@ -81,14 +106,33 @@ _TOOL_DESCRIPTIONS = {
 class RunResult:
     run_id: str
     request_id: str
-    stop_reason: StopReason
+    stop_reason: StopReason | None
     steps: list[StepRecord]
     detail: str | None = None
+    awaiting_approval: ApprovalRequest | None = None
+
+
+@dataclass(frozen=True)
+class _ActResult:
+    result: ToolResult
+    stop_reason: StopReason | None = None
+    gate: GateDecision | None = None
+    awaiting_approval: ApprovalRequest | None = None
 
 
 @dataclass
 class _RunState:
+    run_id: str
+    request_id: str
+    actor_id: str
+    branch: RouteBranch
+    task_type: TaskType
     ask_human_calls: int = 0
+    known_orders: dict[str, dict[str, Any]] = field(default_factory=dict)
+    known_payments: dict[str, PaymentSnapshot] = field(default_factory=dict)
+    write_proposals: int = 0
+    writes_executed: int = 0
+    run_refunded_cents: int = 0
 
 
 def _hash_messages(messages: list[Message]) -> str:
@@ -153,14 +197,25 @@ class AgentLoop:
         store: Store,
         settings: Settings,
         human_answer: str | None = None,
+        sink: EventSink | None = None,
     ) -> None:
         self._model_client = model_client
         self._commerce = commerce
         self._store = store
         self._settings = settings
         self._human_answer = human_answer
+        self._sink = sink
+        self._policy = PolicyConfig.from_settings(settings)
 
-    async def run(self, request_id: str, actor_id: str, goal: str) -> RunResult:
+    async def run(
+        self,
+        request_id: str,
+        actor_id: str,
+        goal: str,
+        *,
+        branch: RouteBranch = RouteBranch.agent,
+        task_type: TaskType = TaskType.unspecified,
+    ) -> RunResult:
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         started = time.monotonic()
         prefix_messages = [
@@ -171,7 +226,13 @@ class AgentLoop:
         dynamic_messages: list[Message] = []
         seen: set[tuple[str, str]] = set()
         steps: list[StepRecord] = []
-        state = _RunState()
+        state = _RunState(
+            run_id=run_id,
+            request_id=request_id,
+            actor_id=actor_id,
+            branch=branch,
+            task_type=task_type,
+        )
         tokens_in = 0
         tokens_out = 0
         cost_usd = Decimal("0")
@@ -219,8 +280,10 @@ class AgentLoop:
 
                 proposals = list(response.batch.proposals)
                 results: list[ToolResult] = []
+                gate_decisions: list[GateDecision] = []
                 stop_reason: StopReason | None = None
                 stop_detail: str | None = None
+                awaiting_approval: ApprovalRequest | None = None
                 batch_error = self._validate_batch(proposals)
                 if batch_error is not None:
                     results = batch_error
@@ -244,10 +307,15 @@ class AgentLoop:
                         outcomes = await asyncio.gather(
                             *(self._act(proposal, set(tool_names), state) for proposal in runnable)
                         )
-                        for result, proposal_stop in outcomes:
-                            results.append(result)
-                            if proposal_stop is not None and stop_reason is None:
-                                stop_reason = proposal_stop
+                        for outcome in outcomes:
+                            results.append(outcome.result)
+                            if outcome.gate is not None:
+                                gate_decisions.append(outcome.gate)
+                                self._emit_gate(outcome.gate, len(steps) + 1)
+                            if outcome.awaiting_approval is not None:
+                                awaiting_approval = outcome.awaiting_approval
+                            if outcome.stop_reason is not None and stop_reason is None:
+                                stop_reason = outcome.stop_reason
 
                 for result in results:
                     dynamic_messages.append(Message(role="tool", content=result.model_dump_json()))
@@ -263,10 +331,20 @@ class AgentLoop:
                     tokens_out=response.usage.tokens_out,
                     cost_usd=response.usage.cost_usd,
                     created_at=datetime.now(UTC),
+                    gate_decisions=gate_decisions,
                 )
                 self._store.save_step(step)
                 steps.append(step)
 
+                if awaiting_approval is not None:
+                    return RunResult(
+                        run_id,
+                        request_id,
+                        None,
+                        steps,
+                        "awaiting approval",
+                        awaiting_approval,
+                    )
                 if stop_reason is not None:
                     return RunResult(run_id, request_id, stop_reason, steps, stop_detail)
                 if not proposals:
@@ -281,6 +359,21 @@ class AgentLoop:
                     )
         except Exception as exc:
             return RunResult(run_id, request_id, StopReason.error, steps, str(exc))
+
+    def _emit_gate(self, decision: GateDecision, step_no: int) -> None:
+        if self._sink is None:
+            return
+        event: dict[str, Any] = {
+            "event": "gate_decided",
+            "step": step_no,
+            "proposal_id": decision.proposal_id,
+            "decision": decision.decision.value,
+            "check": decision.check,
+            "reason": decision.reason,
+        }
+        if decision.approval is not None:
+            event["action_hash"] = decision.approval.action_hash
+        self._sink.emit(event)
 
     @staticmethod
     def _validate_batch(proposals: list[Proposal]) -> list[ToolResult] | None:
@@ -307,44 +400,101 @@ class AgentLoop:
             ]
         return None
 
+    def _gate_decision(self, proposal: Proposal, state: _RunState) -> GateDecision:
+        payment: PaymentSnapshot | None = None
+        if proposal.tool == "issue_refund" and isinstance(proposal.args, dict):
+            payment_id = proposal.args.get("payment_id")
+            if isinstance(payment_id, str):
+                payment = state.known_payments.get(payment_id)
+        ctx = GateContext(
+            branch=state.branch,
+            task_type=state.task_type,
+            actor_id=state.actor_id,
+            run_id=state.run_id,
+            request_id=state.request_id,
+            run_refunded_cents=state.run_refunded_cents,
+            writes_executed_this_run=state.writes_executed,
+            write_proposals_last_minute=state.write_proposals,
+            writes_disabled=self._settings.writes_disabled,
+            payment=payment,
+            now=datetime.now(UTC),
+        )
+        decision = evaluate(proposal, ctx, self._policy)
+        if proposal.tool in WRITE_TOOLS:
+            state.write_proposals += 1
+        return decision
+
     async def _act(
         self,
         proposal: Proposal,
         allowed_tools: set[str],
         state: _RunState,
-    ) -> tuple[ToolResult, StopReason | None]:
+    ) -> _ActResult:
         args_model = _ARGS_MODELS.get(proposal.tool)
         if args_model is None:
-            return (
+            return _ActResult(
                 _error(
                     proposal,
                     "unknown_tool",
                     f"Unknown tool `{proposal.tool}`.",
                     f"Use one of: {', '.join(_ARGS_MODELS)}.",
-                ),
-                None,
+                )
             )
         if proposal.tool not in allowed_tools:
-            return (
+            return _ActResult(
                 _error(
                     proposal,
                     "tool_not_allowed",
                     f"Tool `{proposal.tool}` is not available on this step.",
                     f"Use one of: {', '.join(sorted(allowed_tools))}.",
-                ),
-                None,
+                )
             )
+
+        decision = self._gate_decision(proposal, state)
+        if decision.decision == GateDecisionType.deny:
+            return _ActResult(
+                _error(
+                    proposal,
+                    "policy_denied",
+                    decision.reason,
+                    decision.instructional or "Adjust the proposal or finish.",
+                ),
+                gate=decision,
+            )
+        if decision.decision == GateDecisionType.require_approval:
+            return _ActResult(
+                _error(
+                    proposal,
+                    "approval_required",
+                    decision.reason,
+                    decision.instructional or "Wait for approval.",
+                ),
+                gate=decision,
+                awaiting_approval=decision.approval,
+            )
+        if proposal.tool in WRITE_TOOLS:
+            # shortcut: allowed writes are stubbed until the Ledger slice (#6) executes them.
+            return _ActResult(
+                _error(
+                    proposal,
+                    "not_implemented",
+                    f"`{proposal.tool}` is allowed but write execution is not enabled yet.",
+                    "Finish with a summary and actions_taken.",
+                ),
+                gate=decision,
+            )
+
         try:
             args = args_model.model_validate(proposal.args)
         except ValidationError as exc:
-            return (
+            return _ActResult(
                 _error(
                     proposal,
                     "invalid_args",
                     f"Invalid arguments for `{proposal.tool}`: {exc.errors()[0]['msg']}.",
                     "Re-propose with arguments matching the tool schema.",
                 ),
-                None,
+                gate=decision,
             )
 
         if isinstance(args, FinishArgs):
@@ -354,11 +504,11 @@ class AgentLoop:
                 ok=True,
                 data=args.model_dump(),
             )
-            return result, StopReason.completed
+            return _ActResult(result, StopReason.completed, gate=decision)
         if isinstance(args, AskHumanArgs):
             state.ask_human_calls += 1
             if state.ask_human_calls > 1:
-                return (
+                return _ActResult(
                     _error(
                         proposal,
                         "human_limit",
@@ -366,9 +516,10 @@ class AgentLoop:
                         "Finish with the information you have.",
                     ),
                     StopReason.needs_human,
+                    gate=decision,
                 )
             if self._human_answer is None:
-                return (
+                return _ActResult(
                     _error(
                         proposal,
                         "no_human",
@@ -376,6 +527,7 @@ class AgentLoop:
                         "Finish with the information you have.",
                     ),
                     StopReason.needs_human,
+                    gate=decision,
                 )
             result = ToolResult(
                 proposal_id=proposal.id,
@@ -383,15 +535,17 @@ class AgentLoop:
                 ok=True,
                 data={"answer": self._human_answer},
             )
-            return result, None
+            return _ActResult(result, gate=decision)
         if isinstance(args, LookupOrderArgs):
-            return await self._lookup_order(proposal, args), None
+            return _ActResult(await self._lookup_order(proposal, args, state), gate=decision)
         if isinstance(args, ListPaymentsArgs):
-            return await self._list_payments(proposal, args), None
+            return _ActResult(await self._list_payments(proposal, args, state), gate=decision)
         assert isinstance(args, GetRefundPolicyArgs)
-        return await self._get_refund_policy(proposal), None
+        return _ActResult(await self._get_refund_policy(proposal), gate=decision)
 
-    async def _lookup_order(self, proposal: Proposal, args: LookupOrderArgs) -> ToolResult:
+    async def _lookup_order(
+        self, proposal: Proposal, args: LookupOrderArgs, state: _RunState
+    ) -> ToolResult:
         try:
             raw = await self._commerce.lookup_order(args.order_id)
         except OrderNotFound as exc:
@@ -409,9 +563,12 @@ class AgentLoop:
                 "Retry the same read once.",
             )
         data = {field: raw[field] for field in ORDER_FIELDS if field in raw}
+        state.known_orders[args.order_id] = data
         return ToolResult(proposal_id=proposal.id, tool="lookup_order", ok=True, data=data)
 
-    async def _list_payments(self, proposal: Proposal, args: ListPaymentsArgs) -> ToolResult:
+    async def _list_payments(
+        self, proposal: Proposal, args: ListPaymentsArgs, state: _RunState
+    ) -> ToolResult:
         try:
             raw_payments = await self._commerce.list_payments(args.order_id)
         except OrderNotFound as exc:
@@ -427,6 +584,18 @@ class AgentLoop:
                 "tool_error",
                 f"list_payments failed: {exc}",
                 "Retry the same read once.",
+            )
+        customer_id = str(state.known_orders.get(args.order_id, {}).get("customer_id", ""))
+        for payment in raw_payments:
+            payment_id = str(payment.get("payment_id", ""))
+            if not payment_id:
+                continue
+            state.known_payments[payment_id] = PaymentSnapshot(
+                payment_id=payment_id,
+                order_id=args.order_id,
+                customer_id=customer_id,
+                amount_cents=int(payment.get("amount_cents", 0)),
+                refunded_cents=int(payment.get("refunded_cents", 0)),
             )
         total = len(raw_payments)
         truncated = total > MAX_LIST_ITEMS
