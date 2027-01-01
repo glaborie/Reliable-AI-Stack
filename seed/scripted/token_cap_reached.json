@@ -1,0 +1,19 @@
+{
+  "turns": [
+    {
+      "proposals": [
+        {
+          "id": "p1",
+          "tool": "lookup_order",
+          "args": {
+            "order_id": "ord_4471"
+          }
+        }
+      ],
+      "usage": {
+        "tokens_in": 60,
+        "tokens_out": 60
+      }
+    }
+  ]
+}

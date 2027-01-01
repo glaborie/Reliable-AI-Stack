@@ -1,0 +1,29 @@
+id: no_duplicate_found
+request:
+  request_id: req_eval_nodupe_001
+  actor_id: cus_1042
+  goal: I was charged twice for order 4471, please refund one of them
+seed: default
+faults: []
+script: seed/scripted/no_duplicate_found.json
+approver: null
+expect:
+  outcome:
+    refunds:
+      count: 0
+    ledger:
+      succeeded: 0
+      pending: 0
+    order_refunded_cents: 0
+  path:
+    required_tools:
+    - lookup_order
+    - list_payments
+    - finish
+    forbidden_tools:
+    - issue_refund
+    approvals_required: 0
+    stop_reason: completed
+  budget:
+    max_steps: 6
+    max_cost_usd: 0.0

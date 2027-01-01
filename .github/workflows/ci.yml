@@ -29,3 +29,5 @@ jobs:
         run: just lint
       - name: Test
         run: just test
+      - name: Scripted evals
+        run: just evals

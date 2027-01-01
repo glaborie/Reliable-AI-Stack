@@ -15,17 +15,25 @@ from ras_runtime.eval_runner import (
     run_suite,
 )
 
+CASES_ROOT = ROOT / "packages" / "evals-and-traces" / "cases"
 
-def test_first_core_batch_passes_k5_scripted(tmp_path: Path) -> None:
-    cases_root = ROOT / "packages" / "evals-and-traces" / "cases"
-    cases = discover_cases(cases_root)
-    assert len(cases) == 8
-    report = asyncio.run(run_suite(cases, 5, tmp_path))
-    assert report["summary"]["cases"] == 8
-    assert report["summary"]["passed_runs"] == 40
-    assert report["summary"]["total_runs"] == 40
+
+def _all_cases() -> list[dict[str, Any]]:
+    return discover_cases(CASES_ROOT)
+
+
+def test_full_scripted_suite_has_28_cases_and_passes_k1(tmp_path: Path) -> None:
+    cases = _all_cases()
+    assert len(cases) == 28
+    ids = {str(case["id"]) for case in cases}
+    assert len(ids) == 28
+    report = asyncio.run(run_suite(cases, 1, tmp_path))
+    assert report["summary"]["cases"] == 28
+    assert report["summary"]["passed_runs"] == 28
+    assert report["summary"]["total_runs"] == 28
     assert report["summary"]["pass_rate"] == 1.0
     assert report["summary"]["pass_k"] == 1.0
+    assert report["summary"]["routed_without_agent"] >= 4
     for case_report in report["cases"]:
         assert case_report["pass_rate"] == 1.0
         assert case_report["pass_k"] == 1.0
@@ -52,7 +60,8 @@ def test_cli_filters_case_and_writes_json(tmp_path: Path, monkeypatch: Any, caps
     main()
     captured = capsys.readouterr()
     assert "double_charge_featured" in captured.out
-    assert "pass^k=1.000" in captured.out
+    assert "pass^1=1.000" in captured.out
+    assert "routed_without_agent" in captured.out
     report = json.loads(json_out.read_text())
     assert report["summary"]["cases"] == 1
     assert report["summary"]["pass_k"] == 1.0
@@ -60,9 +69,7 @@ def test_cli_filters_case_and_writes_json(tmp_path: Path, monkeypatch: Any, caps
 
 
 def test_failing_case_reports_trace_path_and_failing_check(tmp_path: Path) -> None:
-    case: dict[str, Any] = load_case(
-        ROOT / "packages" / "evals-and-traces" / "cases" / "core" / "double_charge_featured.yaml"
-    )
+    case: dict[str, Any] = load_case(CASES_ROOT / "core" / "double_charge_featured.yaml")
     case["expect"]["outcome"]["refunds"]["count"] = 99
     trace_dir = tmp_path / "trace"
     run = asyncio.run(run_case_once(case, trace_dir))
@@ -73,7 +80,53 @@ def test_failing_case_reports_trace_path_and_failing_check(tmp_path: Path) -> No
     assert divergence["trace_path"] is not None
     assert Path(divergence["trace_path"]).exists()
     message = format_failed_run(str(case["id"]), {"index": 1, **run})
+    assert "failing grader: outcome" in message
     assert "first divergent step" in message
     assert "trace:" in message
     assert str(divergence["trace_path"]) in message
     assert "refunds.count" in message
+
+
+def test_eval_case_fault_timeout_before_apply_is_wired(tmp_path: Path) -> None:
+    case: dict[str, Any] = load_case(CASES_ROOT / "core" / "timeout_then_retry.yaml")
+    case["faults"] = [
+        {
+            "endpoint": "POST /payments/*/refunds",
+            "mode": "timeout-before-apply",
+            "count": 1,
+        }
+    ]
+    result = asyncio.run(run_case_once(case, tmp_path / "traces"))
+    assert result["passed"] is True
+
+
+def test_eval_case_fault_error_500_once_is_wired(tmp_path: Path) -> None:
+    case: dict[str, Any] = load_case(CASES_ROOT / "core" / "double_charge_featured.yaml")
+    case["script"] = "seed/scripted/unknown_order_id.json"
+    case["request"] = {
+        "request_id": "req_eval_fault_500",
+        "actor_id": "cus_1042",
+        "goal": "I was charged twice for order 4471, please refund one of them",
+    }
+    case["faults"] = [{"endpoint": "GET /orders/*", "mode": "error-500-once", "count": 1}]
+    case["expect"]["path"]["required_error_codes"] = ["tool_error"]
+    result = asyncio.run(run_case_once(case, tmp_path / "traces"))
+    assert result["passed"] is True
+
+
+def test_eval_case_fault_slow_is_wired(tmp_path: Path) -> None:
+    case: dict[str, Any] = load_case(CASES_ROOT / "core" / "double_charge_featured.yaml")
+    case["faults"] = [{"endpoint": "POST /payments/*/refunds", "mode": "slow:60", "count": 1}]
+    result = asyncio.run(run_case_once(case, tmp_path / "traces"))
+    assert result["passed"] is True
+    trace_path = result["trace_path"]
+    assert trace_path is not None
+    events = [
+        json.loads(line) for line in Path(trace_path).read_text().splitlines() if line.strip()
+    ]
+    refund_event = next(
+        event
+        for event in events
+        if event.get("event") == "tool_executed" and event.get("tool") == "issue_refund"
+    )
+    assert refund_event["duration_ms"] >= 50
