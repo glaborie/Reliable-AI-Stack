@@ -1,5 +1,8 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
-trace_dir := env_var_or_default("RAS_TRACE_DIR", "/data/traces")
+export RAS_DB_PATH := env_var_or_default("RAS_DB_PATH", "data/reliable.db")
+export RAS_TRACE_DIR := env_var_or_default("RAS_TRACE_DIR", "data/traces")
+export RAS_COMMERCE_DB := env_var_or_default("RAS_COMMERCE_DB", "data/commerce.db")
+trace_dir := env_var_or_default("RAS_TRACE_DIR", "data/traces")
 
 bootstrap:
     uv sync --all-packages
