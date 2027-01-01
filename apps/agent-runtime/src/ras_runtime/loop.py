@@ -23,7 +23,6 @@ from ras_contracts import (
     ModelClient,
     ModelRequest,
     Proposal,
-    ProposalBatch,
     RouteBranch,
     StopReason,
     TaskType,
@@ -42,6 +41,13 @@ from ras_state import (
 
 from .commerce import CommerceClient, CommerceError, OrderNotFound
 from .config import Settings
+from .context import (
+    ConfirmedFact,
+    ContextBuilder,
+    TurnSnapshot,
+    action_log_line,
+    facts_from_result,
+)
 from .events import EventSink
 from .gate import WRITE_TOOLS, GateContext, PaymentSnapshot, PolicyConfig, evaluate
 from .store import StepRecord, Store
@@ -227,6 +233,7 @@ class AgentLoop:
             pending_ttl_seconds=settings.ledger_pending_ttl_seconds,
         )
         self._approval_source = approval_source
+        self._context_builder = ContextBuilder(_tool_schemas(tuple(_ARGS_MODELS)))
 
     async def run(
         self,
@@ -299,7 +306,7 @@ class AgentLoop:
             if gate_decision is None:
                 return await self._execute(record, steps)
             branch, task_type = self._route_from_record(record)
-            state, _, _, _, _, _ = self._restore(record, steps[:-1], branch, task_type)
+            state, _, _, _, _ = self._restore(record, steps[:-1], branch, task_type)
             state.write_proposals += 1 if proposal.tool in WRITE_TOOLS else 0
             resolved = await self._resolve_approval(proposal, gate_decision, state)
             if resolved is None:
@@ -362,7 +369,6 @@ class AgentLoop:
         task_type: TaskType,
     ) -> tuple[
         _RunState,
-        list[Message],
         set[tuple[str, str]],
         int,
         int,
@@ -375,20 +381,11 @@ class AgentLoop:
             branch=branch,
             task_type=task_type,
         )
-        dynamic_messages: list[Message] = []
         seen: set[tuple[str, str]] = set()
         tokens_in = 0
         tokens_out = 0
         cost_usd = Decimal("0")
         for step in steps:
-            dynamic_messages.append(
-                Message(
-                    role="assistant",
-                    content=ProposalBatch(proposals=step.proposals).model_dump_json(),
-                )
-            )
-            for result_item in step.results:
-                dynamic_messages.append(Message(role="tool", content=result_item.model_dump_json()))
             tokens_in += step.tokens_in
             tokens_out += step.tokens_out
             cost_usd += step.cost_usd
@@ -443,7 +440,7 @@ class AgentLoop:
                     amount = receipt.get("amount_cents")
                     if isinstance(amount, int):
                         state.run_refunded_cents += amount
-        return state, dynamic_messages, seen, tokens_in, tokens_out, cost_usd
+        return state, seen, tokens_in, tokens_out, cost_usd
 
     def _finish(
         self,
@@ -485,14 +482,8 @@ class AgentLoop:
     async def _execute(self, record: RunRecord, steps: list[StepRecord]) -> RunResult:
         run_id = record.run_id
         branch, task_type = self._route_from_record(record)
-        goal = record.goal
         started = time.monotonic()
-        prefix_messages = [
-            Message(role="system", content=INSTRUCTIONS),
-            Message(role="user", content=goal),
-        ]
-        prefix_hash = _hash_messages(prefix_messages)
-        state, dynamic_messages, seen, tokens_in, tokens_out, cost_usd = self._restore(
+        state, seen, tokens_in, tokens_out, cost_usd = self._restore(
             record, steps, branch, task_type
         )
 
@@ -510,10 +501,12 @@ class AgentLoop:
 
                 final_step = len(steps) == self._settings.max_steps - 1
                 tool_names = FINAL_STEP_TOOLS if final_step else tuple(_ARGS_MODELS)
+                confirmed_facts, action_log, turns = self._context_inputs(steps)
+                built = self._context_builder.build(record.goal, confirmed_facts, action_log, turns)
                 request = ModelRequest(
                     model=self._settings.model_agent or "scripted",
-                    prefix_messages=prefix_messages,
-                    dynamic_messages=list(dynamic_messages),
+                    prefix_messages=built.prefix_messages,
+                    dynamic_messages=built.dynamic_messages,
                     tools=_tool_schemas(tool_names),
                     max_proposals=MAX_PROPOSALS_PER_BATCH,
                     allow_tools=list(tool_names),
@@ -532,9 +525,6 @@ class AgentLoop:
                 tokens_in += response.usage.tokens_in
                 tokens_out += response.usage.tokens_out
                 cost_usd += response.usage.cost_usd
-                dynamic_messages.append(
-                    Message(role="assistant", content=response.batch.model_dump_json())
-                )
 
                 proposals = list(response.batch.proposals)
                 results: list[ToolResult] = []
@@ -586,14 +576,11 @@ class AgentLoop:
                             if outcome.stop_reason is not None and stop_reason is None:
                                 stop_reason = outcome.stop_reason
 
-                for result in results:
-                    dynamic_messages.append(Message(role="tool", content=result.model_dump_json()))
-
                 step = StepRecord(
                     run_id=run_id,
                     step_no=len(steps) + 1,
-                    ctx_hash=_hash_messages(prefix_messages + dynamic_messages),
-                    prefix_hash=prefix_hash,
+                    ctx_hash=built.ctx_hash,
+                    prefix_hash=built.prefix_hash,
                     proposals=proposals,
                     results=results,
                     tokens_in=response.usage.tokens_in,
@@ -615,18 +602,33 @@ class AgentLoop:
                     )
                 if stop_reason is not None:
                     return self._finish(record, stop_reason, steps, stop_detail)
-                if not proposals:
-                    dynamic_messages.append(
-                        Message(
-                            role="user",
-                            content=(
-                                "No tool proposal returned. Prose alone cannot act; "
-                                "reply with a tool proposal or call finish."
-                            ),
-                        )
-                    )
         except Exception as exc:
             return self._finish(record, StopReason.error, steps, str(exc))
+
+    def _context_inputs(
+        self, steps: list[StepRecord]
+    ) -> tuple[list[ConfirmedFact], list[str], list[TurnSnapshot]]:
+        facts: list[ConfirmedFact] = []
+        lines: list[str] = []
+        turns: list[TurnSnapshot] = []
+        for step in steps:
+            gates = {gate.proposal_id: gate for gate in step.gate_decisions}
+            results_by_id: dict[str, ToolResult] = {}
+            for result in step.results:
+                results_by_id.setdefault(result.proposal_id, result)
+            if not step.proposals:
+                if not step.results:
+                    lines.append(f"step {step.step_no}: no proposal (prose only)")
+                turns.append(TurnSnapshot(proposals=step.proposals, results=step.results))
+                continue
+            for proposal in step.proposals:
+                result = results_by_id.get(proposal.id)
+                gate = gates.get(proposal.id)
+                lines.append(action_log_line(step.step_no, proposal, result, gate))
+                if result is not None and result.ok:
+                    facts.extend(facts_from_result(result))
+            turns.append(TurnSnapshot(proposals=step.proposals, results=step.results))
+        return facts, lines, turns
 
     def _emit_gate(self, decision: GateDecision, step_no: int) -> None:
         if self._sink is None:
