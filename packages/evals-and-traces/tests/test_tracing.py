@@ -65,3 +65,37 @@ def test_trace_writer_validates_and_writes_featured_events(
         assert validate_event(event) == []
     raw = (tmp_path / "run_fixture.jsonl").read_text().splitlines()[0]
     assert json.loads(raw)["run_id"] == "run_fixture"
+
+
+def test_guardrail_and_dlp_events_are_known_and_validated(tmp_path: Path) -> None:
+    assert EVENT_REQUIRED_FIELDS["guardrail_decided"] == frozenset(
+        {"stage", "action", "code", "finding_count"}
+    )
+    assert EVENT_REQUIRED_FIELDS["dlp_redacted"] == frozenset({"stage", "categories", "count"})
+    writer = TraceWriter(tmp_path, "run_x")
+    writer.emit(
+        "guardrail_decided",
+        stage="tool_output",
+        action="redact",
+        code="redacted",
+        finding_count=2,
+    )
+    writer.emit(
+        "dlp_redacted",
+        stage="tool_output",
+        categories=["email"],
+        count=1,
+    )
+    writer.close()
+    events = load_trace(tmp_path / "run_x.jsonl")
+    for event in events:
+        assert validate_event(event) == []
+    missing = {
+        "ts": "2027-01-01T00:00:00+00:00",
+        "run_id": "run_x",
+        "event": "guardrail_decided",
+        "stage": "output",
+    }
+    errors = validate_event(missing)
+    assert any("missing field action" in error for error in errors)
+    assert any("missing field finding_count" in error for error in errors)

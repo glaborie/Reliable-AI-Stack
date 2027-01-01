@@ -32,6 +32,8 @@ EVENT_REQUIRED_FIELDS: dict[str, frozenset[str]] = {
             "result_summary",
         }
     ),
+    "guardrail_decided": frozenset({"stage", "action", "code", "finding_count"}),
+    "dlp_redacted": frozenset({"stage", "categories", "count"}),
     "stop": frozenset(
         {
             "reason",

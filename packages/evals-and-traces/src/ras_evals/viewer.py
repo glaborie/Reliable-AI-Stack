@@ -134,6 +134,30 @@ def render_viewer(events: list[dict[str, Any]]) -> str:
                     f"{_e(summary)}"
                     "</div>"
                 )
+            elif name == "guardrail_decided":
+                parts.append(
+                    "<div>"
+                    f"{_render_badge(str(event.get('action', 'allow')))}"
+                    f"guardrail {_e(event.get('stage', ''))}: "
+                    f"{_e(event.get('code', ''))} "
+                    f"(findings={_e(event.get('finding_count', 0))})"
+                    "</div>"
+                )
+            elif name == "dlp_redacted":
+                categories = event.get("categories", [])
+                rendered_categories = (
+                    ", ".join(str(item) for item in categories)
+                    if isinstance(categories, list)
+                    else str(categories)
+                )
+                parts.append(
+                    "<div>"
+                    f"{_render_badge('deny')}DLP redacted "
+                    f"{_e(event.get('stage', ''))}: "
+                    f"{_e(rendered_categories)} "
+                    f"(count={_e(event.get('count', 0))})"
+                    "</div>"
+                )
             elif name == "approval_requested":
                 parts.append(
                     '<div class="approval">'

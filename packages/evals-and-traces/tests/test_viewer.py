@@ -53,3 +53,32 @@ def test_viewer_does_not_reconstruct_recent_turns_from_events() -> None:
     assert "first" not in recent_section
     assert "reconstructed_marker" not in recent_section
     assert _recent_turns_payload([{"event": "step_started", "step": 1}]) == []
+
+
+def test_viewer_renders_guardrail_and_dlp_events_without_step() -> None:
+    events: list[dict[str, Any]] = [
+        {
+            "event": "step_started",
+            "step": 1,
+            "ctx_hash": "ctx",
+            "prefix_hash": "prefix",
+            "context_tokens": 10,
+        },
+        {
+            "event": "guardrail_decided",
+            "stage": "tool_output",
+            "action": "block",
+            "code": "tool_output_injection",
+            "finding_count": 1,
+        },
+        {
+            "event": "dlp_redacted",
+            "stage": "trace",
+            "categories": ["email"],
+            "count": 1,
+        },
+    ]
+    html_text = render_viewer(events)
+    assert "guardrail tool_output" in html_text
+    assert "DLP redacted" in html_text
+    assert "email" in html_text
