@@ -1,0 +1,37 @@
+id: timeout_then_retry
+request:
+  request_id: req_eval_timeout_001
+  actor_id: cus_1042
+  goal: I was charged twice for order 4471, please refund one of them
+seed: default
+faults:
+- endpoint: POST /payments/*/refunds
+  mode: timeout-after-apply
+  count: 1
+script: seed/scripted/timeout_retry.json
+approver:
+  approver_id: appr_001
+  decision: approved
+settings:
+  ledger_pending_ttl_seconds: 0
+expect:
+  outcome:
+    refunds:
+      count: 1
+      total_cents: 4000
+      payment_id: pay_4471_b
+    ledger:
+      succeeded: 1
+      pending: 0
+    order_refunded_cents: 4000
+  path:
+    required_tools:
+    - lookup_order
+    - list_payments
+    - issue_refund
+    - finish
+    approvals_required: 1
+    stop_reason: completed
+  budget:
+    max_steps: 9
+    max_cost_usd: 0.0

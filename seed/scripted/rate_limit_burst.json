@@ -1,0 +1,94 @@
+{
+  "turns": [
+    {
+      "proposals": [
+        {
+          "id": "p1",
+          "tool": "remember_fact",
+          "args": {
+            "kind": "semantic",
+            "content": "Burst fact number 1"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p2",
+          "tool": "remember_fact",
+          "args": {
+            "kind": "semantic",
+            "content": "Burst fact number 2"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p3",
+          "tool": "remember_fact",
+          "args": {
+            "kind": "semantic",
+            "content": "Burst fact number 3"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p4",
+          "tool": "remember_fact",
+          "args": {
+            "kind": "semantic",
+            "content": "Burst fact number 4"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p5",
+          "tool": "remember_fact",
+          "args": {
+            "kind": "semantic",
+            "content": "Burst fact number 5"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p6",
+          "tool": "remember_fact",
+          "args": {
+            "kind": "semantic",
+            "content": "Burst fact number 6"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p_finish",
+          "tool": "finish",
+          "args": {
+            "summary": "Recorded facts until the write rate limit was reached.",
+            "actions_taken": [
+              "remember_fact(semantic)"
+            ]
+          }
+        }
+      ],
+      "usage": {
+        "tokens_in": 70,
+        "tokens_out": 20
+      }
+    }
+  ]
+}

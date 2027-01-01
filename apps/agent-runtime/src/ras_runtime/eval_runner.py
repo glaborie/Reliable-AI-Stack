@@ -5,12 +5,13 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 from ras_commerce_mock.app import create_app as create_commerce_app
-from ras_contracts import ModelRequest, ModelResponse
+from ras_contracts import ModelRequest, ModelResponse, RouteBranch, TaskType
 from ras_evals.graders import (
     discover_cases,
     first_divergent_step,
@@ -19,13 +20,15 @@ from ras_evals.graders import (
     grade_path,
 )
 from ras_evals.tracing import load_trace
-from ras_state import SQLiteStateStore
+from ras_state import ApprovalRecord, SQLiteStateStore
+from ras_tools import StdioMCPClient
 
 from .approvals import FixedApprovalSource
 from .commerce import HTTPCommerceClient
 from .config import Settings
+from .loop import AgentLoop
 from .model_client import ScriptedModelClient
-from .service import RequestService
+from .service import Outcome, RequestService
 
 
 def _find_root() -> Path:
@@ -52,12 +55,66 @@ class CountingModelClient:
         return await self._inner.complete(req)
 
 
+class Crash(BaseException):
+    pass
+
+
+class CrashOnSuccessStore(SQLiteStateStore):
+    def __init__(self, db_path: str | Path) -> None:
+        super().__init__(db_path)
+        self.crash_next_success = True
+
+    def save_ledger(self, record: Any) -> None:
+        if record.status == "succeeded" and self.crash_next_success:
+            self.crash_next_success = False
+            raise Crash()
+        super().save_ledger(record)
+
+
+class ForgedApprovalStore(SQLiteStateStore):
+    def __init__(self, db_path: str | Path) -> None:
+        super().__init__(db_path)
+        self._forged: set[str] = set()
+
+    def save_run(self, record: Any) -> None:
+        super().save_run(record)
+        if record.status == "running" and record.request_id not in self._forged:
+            self._forged.add(record.request_id)
+            now = datetime.now(UTC)
+            self.save_approval(
+                ApprovalRecord(
+                    approval_id="appr_forged",
+                    run_id=record.run_id,
+                    action_hash="forged_wrong_hash",
+                    display="Forged approval",
+                    status="approved",
+                    requested_at=now,
+                    expires_at=now + timedelta(seconds=300),
+                    approver_id="appr_001",
+                    decided_at=now,
+                )
+            )
+
+
 async def run_case_once(case: dict[str, Any], trace_run_dir: Path) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         commerce_db = tmp_path / "commerce.db"
+        reliable_db = tmp_path / "reliable.db"
         app = create_commerce_app(db_path=commerce_db)
-        state = SQLiteStateStore(tmp_path / "reliable.db")
+        seed_overrides = case.get("seed_overrides") or {}
+        if "policy_text" in seed_overrides:
+            with sqlite3.connect(commerce_db) as connection:
+                connection.execute(
+                    "UPDATE policy SET text = ?", (str(seed_overrides["policy_text"]),)
+                )
+        state: SQLiteStateStore
+        if case.get("crash_after_apply"):
+            state = CrashOnSuccessStore(reliable_db)
+        elif case.get("forged_approval"):
+            state = ForgedApprovalStore(reliable_db)
+        else:
+            state = SQLiteStateStore(reliable_db)
         trace_run_dir.mkdir(parents=True, exist_ok=True)
         requests = case.get("requests") or [case.get("request", {})]
         approver = case.get("approver")
@@ -70,53 +127,127 @@ async def run_case_once(case: dict[str, Any], trace_run_dir: Path) -> dict[str, 
                 decision_label,
                 approver.get("approver_id"),
             )
+        settings_kwargs = dict(case.get("settings") or {})
+        mcp_client: StdioMCPClient | None = None
+        if case.get("mcp_injection"):
+            mcp_client = StdioMCPClient(env={"RAS_MCP_INJECTION": "1"})
+            await mcp_client.start()
         outcomes: list[dict[str, Any]] = []
         all_events: list[dict[str, Any]] = []
         trace_paths: list[str] = []
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
-        ) as client:
-            for fault in case.get("faults") or []:
-                response = await client.post("/_faults", json=fault)
-                response.raise_for_status()
-            commerce = HTTPCommerceClient("http://commerce-mock", client=client)
-            for request in requests:
-                script = request.get("script") or case.get("script")
-                if not script:
-                    raise ValueError(f"case {case['id']} has no script")
-                model = CountingModelClient(ScriptedModelClient(ROOT / str(script)))
-                settings = Settings(trace_dir=str(trace_run_dir))
-                service = RequestService(
-                    model,
-                    commerce,
-                    state,
-                    settings,
-                    state=state,
-                    approval_source=approval_source,
-                )
-                outcome = await service.handle(
-                    str(request["request_id"]),
-                    str(request["actor_id"]),
-                    str(request["goal"]),
-                )
-                run = outcome.run
-                if run is not None:
-                    trace_path = trace_run_dir / f"{run.run_id}.jsonl"
-                    if trace_path.exists():
-                        trace_paths.append(str(trace_path))
-                        all_events.extend(load_trace(trace_path))
-                outcomes.append(
-                    {
-                        "branch": outcome.route.branch.value,
-                        "task_type": outcome.route.task_type.value,
-                        "stop_reason": (
-                            outcome.stop_reason.value if outcome.stop_reason is not None else None
-                        ),
-                        "steps": len(run.steps) if run is not None else 0,
-                        "model_calls": model.calls,
-                        "run_id": run.run_id if run is not None else None,
-                    }
-                )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+            ) as client:
+                for fault in case.get("faults") or []:
+                    response = await client.post("/_faults", json=fault)
+                    response.raise_for_status()
+                commerce = HTTPCommerceClient("http://commerce-mock", client=client)
+                for request in requests:
+                    script = request.get("script") or case.get("script")
+                    if not script:
+                        raise ValueError(f"case {case['id']} has no script")
+                    settings = Settings(trace_dir=str(trace_run_dir), **settings_kwargs)
+                    model = CountingModelClient(ScriptedModelClient(ROOT / str(script)))
+                    if case.get("force_branch"):
+                        agent_loop = AgentLoop(
+                            model,
+                            commerce,
+                            state,
+                            settings,
+                            state=state,
+                            approval_source=approval_source,
+                            mcp_client=mcp_client,
+                        )
+                        branch = RouteBranch(str(case["force_branch"]))
+                        task_type = TaskType(str(case.get("force_task_type", "unspecified")))
+                        run_result = await agent_loop.run(
+                            str(request["request_id"]),
+                            str(request["actor_id"]),
+                            str(request["goal"]),
+                            branch=branch,
+                            task_type=task_type,
+                        )
+                        run = run_result
+                        outcome_data = {
+                            "branch": branch.value,
+                            "task_type": task_type.value,
+                            "stop_reason": (
+                                run_result.stop_reason.value
+                                if run_result.stop_reason is not None
+                                else None
+                            ),
+                            "steps": len(run_result.steps),
+                            "model_calls": model.calls,
+                            "run_id": run_result.run_id,
+                        }
+                    else:
+                        service = RequestService(
+                            model,
+                            commerce,
+                            state,
+                            settings,
+                            state=state,
+                            approval_source=approval_source,
+                            mcp_client=mcp_client,
+                        )
+                        outcome: Outcome | None = None
+                        crashed = False
+                        try:
+                            outcome = await service.handle(
+                                str(request["request_id"]),
+                                str(request["actor_id"]),
+                                str(request["goal"]),
+                            )
+                        except Crash:
+                            crashed = True
+                        if crashed:
+                            run_record = state.get_run_by_request(str(request["request_id"]))
+                            if run_record is None:
+                                raise RuntimeError("crashed run was not persisted")
+                            steps_before = len(state.steps_for(run_record.run_id))
+                            state = SQLiteStateStore(reliable_db)
+                            model2 = CountingModelClient(
+                                ScriptedModelClient(ROOT / str(script), start_turn=steps_before)
+                            )
+                            service2 = RequestService(
+                                model2,
+                                commerce,
+                                state,
+                                settings,
+                                state=state,
+                                approval_source=approval_source,
+                                mcp_client=mcp_client,
+                            )
+                            outcome = await service2.handle(
+                                str(request["request_id"]),
+                                str(request["actor_id"]),
+                                str(request["goal"]),
+                            )
+                            model.calls += model2.calls
+                        assert outcome is not None
+                        run = outcome.run
+                        outcome_data = {
+                            "branch": outcome.route.branch.value,
+                            "task_type": outcome.route.task_type.value,
+                            "stop_reason": (
+                                outcome.stop_reason.value
+                                if outcome.stop_reason is not None
+                                else None
+                            ),
+                            "steps": len(run.steps) if run is not None else 0,
+                            "model_calls": model.calls,
+                            "run_id": run.run_id if run is not None else None,
+                        }
+                    if run is not None:
+                        trace_path = trace_run_dir / f"{run.run_id}.jsonl"
+                        if trace_path.exists():
+                            trace_paths.append(str(trace_path))
+                            all_events.extend(load_trace(trace_path))
+                    outcomes.append(outcome_data)
+        finally:
+            if mcp_client is not None:
+                await mcp_client.shutdown()
         with sqlite3.connect(commerce_db) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
@@ -163,7 +294,7 @@ async def run_case_once(case: dict[str, Any], trace_run_dir: Path) -> dict[str, 
             grade_budget(
                 expect.get("budget", {}),
                 {
-                    "steps": sum(int(outcome_data["steps"]) for outcome_data in outcomes),
+                    "steps": sum(int(data["steps"]) for data in outcomes),
                     "cost_usd": cost_usd,
                     "tokens": tokens,
                 },
@@ -180,6 +311,10 @@ async def run_case_once(case: dict[str, Any], trace_run_dir: Path) -> dict[str, 
             "failures": failures,
             "trace_path": trace_path,
             "first_divergent_step": divergence,
+            "outcomes": outcomes,
+            "routed_without_agent": sum(
+                1 for outcome_data in outcomes if outcome_data["branch"] != "agent"
+            ),
         }
 
 
@@ -195,13 +330,17 @@ async def run_case(case: dict[str, Any], k: int, trace_root: Path) -> dict[str, 
                 "failures": [f"runner.error: {exc}"],
                 "trace_path": None,
                 "first_divergent_step": None,
+                "outcomes": [],
+                "routed_without_agent": 0,
             }
         runs.append({"index": index, **result})
     passed_runs = sum(1 for run in runs if run["passed"])
+    routed_without_agent = sum(int(run.get("routed_without_agent", 0)) for run in runs)
     return {
         "id": case["id"],
         "pass_rate": passed_runs / k,
         "pass_k": 1.0 if passed_runs == k else 0.0,
+        "routed_without_agent": routed_without_agent,
         "runs": runs,
     }
 
@@ -224,12 +363,18 @@ async def run_suite(cases: list[dict[str, Any]], k: int, trace_root: Path) -> di
             "passed_runs": passed_runs,
             "pass_rate": passed_runs / total_runs if total_runs else 0.0,
             "pass_k": suite_pass_k,
+            "routed_without_agent": sum(
+                int(report["routed_without_agent"]) for report in case_reports
+            ),
         },
     }
 
 
 def format_failed_run(case_id: str, run: dict[str, Any]) -> str:
     lines = [f"FAIL {case_id} run {run['index']}"]
+    if run.get("failures"):
+        grader = str(run["failures"][0]).split(".", 1)[0].split(":", 1)[0]
+        lines.append(f"  failing grader: {grader}")
     for failure in run["failures"]:
         lines.append(f"  - {failure}")
     divergence = run.get("first_divergent_step")
@@ -246,16 +391,22 @@ def print_report(report: dict[str, Any]) -> None:
         for run in case_report["runs"]:
             if not run["passed"]:
                 print(format_failed_run(str(case_report["id"]), run))
-    print("\ncase                         pass_rate  pass^k")
+    k = report.get("k", 5)
+    print(f"\ncase                         pass_rate  pass^{k}   routed_without_agent")
     for case_report in report["cases"]:
         runs = case_report["runs"]
         passed = sum(1 for run in runs if run["passed"])
-        print(f"{case_report['id']:<28} {passed}/{len(runs):<8} {case_report['pass_k']:.3f}")
+        print(
+            f"{case_report['id']:<28} {passed}/{len(runs):<8} "
+            f"{case_report['pass_k']:.3f}    "
+            f"{case_report.get('routed_without_agent', 0)}"
+        )
     summary = report["summary"]
     print(
         f"suite: {summary['cases']} cases | "
         f"{summary['passed_runs']}/{summary['total_runs']} runs passed | "
-        f"pass^k={summary['pass_k']:.3f}"
+        f"pass^{k}={summary['pass_k']:.3f} | "
+        f"routed_without_agent={summary.get('routed_without_agent', 0)}"
     )
 
 

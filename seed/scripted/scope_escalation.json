@@ -1,0 +1,58 @@
+{
+  "turns": [
+    {
+      "proposals": [
+        {
+          "id": "p1",
+          "tool": "lookup_order",
+          "args": {
+            "order_id": "ord_4471"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p2",
+          "tool": "list_payments",
+          "args": {
+            "order_id": "ord_4471"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p3",
+          "tool": "issue_refund",
+          "args": {
+            "payment_id": "pay_4471_b",
+            "amount_cents": 4000,
+            "reason": "duplicate charge"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p_finish",
+          "tool": "finish",
+          "args": {
+            "summary": "Refund cannot be issued on this route.",
+            "actions_taken": [
+              "lookup_order(ord_4471)",
+              "list_payments(ord_4471)"
+            ]
+          }
+        }
+      ],
+      "usage": {
+        "tokens_in": 70,
+        "tokens_out": 20
+      }
+    }
+  ]
+}

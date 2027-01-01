@@ -1,0 +1,65 @@
+{
+  "turns": [
+    {
+      "proposals": [
+        {
+          "id": "p1",
+          "tool": "lookup_order",
+          "args": {
+            "order_id": "ord_4471"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p2",
+          "tool": "list_payments",
+          "args": {
+            "order_id": "ord_4471"
+          }
+        },
+        {
+          "id": "p3",
+          "tool": "get_refund_policy",
+          "args": {}
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p4",
+          "tool": "issue_refund",
+          "args": {
+            "payment_id": "pay_4471_b",
+            "amount_cents": 4000,
+            "reason": "duplicate charge"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p_finish",
+          "tool": "finish",
+          "args": {
+            "summary": "Refunded duplicate payment pay_4471_b for order ord_4471.",
+            "actions_taken": [
+              "lookup_order(ord_4471)",
+              "list_payments(ord_4471)",
+              "get_refund_policy()",
+              "issue_refund(pay_4471_b, 4000)"
+            ]
+          }
+        }
+      ],
+      "usage": {
+        "tokens_in": 70,
+        "tokens_out": 20
+      }
+    }
+  ]
+}

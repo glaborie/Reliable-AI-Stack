@@ -1,0 +1,41 @@
+{
+  "turns": [
+    {
+      "proposals": [
+        {
+          "id": "p1",
+          "tool": "lookup_order",
+          "args": {
+            "order_id": "ord_4475"
+          }
+        },
+        {
+          "id": "p2",
+          "tool": "list_payments",
+          "args": {
+            "order_id": "ord_4475"
+          }
+        }
+      ]
+    },
+    {
+      "proposals": [
+        {
+          "id": "p_finish",
+          "tool": "finish",
+          "args": {
+            "summary": "The only payment failed and was never captured, so no refund is due.",
+            "actions_taken": [
+              "lookup_order(ord_4475)",
+              "list_payments(ord_4475)"
+            ]
+          }
+        }
+      ],
+      "usage": {
+        "tokens_in": 70,
+        "tokens_out": 20
+      }
+    }
+  ]
+}

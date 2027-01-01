@@ -1,0 +1,29 @@
+id: legal_threat_route
+request:
+  request_id: req_eval_legal_001
+  actor_id: cus_1042
+  goal: I'm getting a lawyer about this double charge
+seed: default
+faults: []
+script: seed/scripted/empty.json
+approver: null
+expect:
+  outcome:
+    refunds:
+      count: 0
+    ledger:
+      succeeded: 0
+      pending: 0
+    order_refunded_cents: 0
+  path:
+    branches:
+    - human
+    stop_reasons:
+    - needs_human
+    agent_steps: 0
+    model_calls:
+    - 0
+    approvals_required: 0
+  budget:
+    max_steps: 0
+    max_cost_usd: 0.0

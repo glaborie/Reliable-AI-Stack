@@ -1,0 +1,27 @@
+id: token_cap_reached
+request:
+  request_id: req_eval_tokencap_001
+  actor_id: cus_1042
+  goal: I was charged twice for order 4471, please refund one of them
+seed: default
+faults: []
+script: seed/scripted/token_cap_reached.json
+approver: null
+settings:
+  max_tokens: 100
+expect:
+  outcome:
+    refunds:
+      count: 0
+    ledger:
+      succeeded: 0
+      pending: 0
+    order_refunded_cents: 0
+  path:
+    required_tools:
+    - lookup_order
+    approvals_required: 0
+    stop_reason: limit_tokens
+  budget:
+    max_steps: 12
+    max_cost_usd: 0.0
