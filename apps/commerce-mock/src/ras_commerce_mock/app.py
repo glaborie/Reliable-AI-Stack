@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hmac
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
@@ -142,11 +143,33 @@ def _receipt_from_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def create_app(db_path: str | Path | None = None, seed_path: str | Path | None = None) -> FastAPI:
+def create_app(
+    db_path: str | Path | None = None,
+    seed_path: str | Path | None = None,
+    api_key: str | None = None,
+) -> FastAPI:
     resolved_db = Path(db_path) if db_path is not None else default_db_path()
     seed_database(resolved_db, seed_path)
     faults: list[dict[str, Any]] = []
     api = FastAPI(title="ras-commerce-mock")
+
+    @api.middleware("http")
+    async def auth_middleware(request: Request, call_next: Any) -> Any:
+        if api_key is None or not api_key:
+            return await call_next(request)
+        if request.url.path == "/health":
+            return await call_next(request)
+        authorization = request.headers.get("Authorization")
+        presented: str | None = None
+        if authorization is not None:
+            parts = authorization.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                presented = parts[1].strip()
+        if presented is None:
+            presented = request.headers.get("X-API-Key")
+        if presented is None or not hmac.compare_digest(presented, api_key):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        return await call_next(request)
 
     def consume_fault(method: str, path: str) -> str | None:
         for fault in faults:

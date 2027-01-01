@@ -13,6 +13,41 @@ def app(tmp_path: Path):
     return create_app(db_path=tmp_path / "commerce.db")
 
 
+async def test_api_key_auth_protects_endpoints_except_health(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "commerce.db", api_key="commerce-secret")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        health = await client.get("/health")
+        assert health.status_code == 200
+        unauthorized = await client.get("/orders/ord_4471")
+        assert unauthorized.status_code == 401
+        wrong = await client.get("/orders/ord_4471", headers={"Authorization": "Bearer wrong"})
+        assert wrong.status_code == 401
+        bearer = await client.get(
+            "/orders/ord_4471", headers={"Authorization": "Bearer commerce-secret"}
+        )
+        assert bearer.status_code == 200
+        header_key = await client.get("/orders/ord_4471", headers={"X-API-Key": "commerce-secret"})
+        assert header_key.status_code == 200
+
+
+async def test_http_client_sends_api_key(tmp_path: Path) -> None:
+    from ras_runtime.commerce import HTTPCommerceClient
+
+    app = create_app(db_path=tmp_path / "commerce.db", api_key="commerce-secret")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"
+    ) as client:
+        authorized = HTTPCommerceClient(
+            "http://commerce-mock", client=client, api_key="commerce-secret"
+        )
+        assert await authorized.get_refund_policy()
+        unauthorized = HTTPCommerceClient("http://commerce-mock", client=client)
+        with pytest.raises(httpx.HTTPStatusError):
+            await unauthorized.get_refund_policy()
+
+
 async def test_get_order_from_deterministic_seed(app) -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://commerce-mock"

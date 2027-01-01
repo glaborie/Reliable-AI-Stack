@@ -143,4 +143,17 @@ def test_enum_values_match_spec() -> None:
         "limit_cost",
         "stuck_loop",
         "error",
+        "budget_exceeded",
+        "guardrail_blocked",
     ]
+
+
+def test_semantic_route_method_is_valid() -> None:
+    route = Route(
+        branch=RouteBranch.direct_answer,
+        task_type=TaskType.policy_question,
+        method="semantic",
+        confidence=0.8,
+        rule_id="prototype:policy_question",
+    )
+    assert Route.model_validate_json(route.model_dump_json()) == route

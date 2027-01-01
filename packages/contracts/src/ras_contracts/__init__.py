@@ -21,6 +21,8 @@ class StopReason(StrEnum):
     limit_cost = "limit_cost"
     stuck_loop = "stuck_loop"
     error = "error"
+    budget_exceeded = "budget_exceeded"
+    guardrail_blocked = "guardrail_blocked"
 
 
 class RouteBranch(StrEnum):
@@ -50,7 +52,7 @@ class Request(ContractModel):
 class Route(ContractModel):
     branch: RouteBranch
     task_type: TaskType
-    method: Literal["rule", "model", "fallback"]
+    method: Literal["rule", "semantic", "model", "fallback"]
     confidence: float
     rule_id: str | None
 

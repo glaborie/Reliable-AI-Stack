@@ -9,6 +9,7 @@ from ras_contracts import Message, ModelClient, ModelRequest, Route, RouteBranch
 
 from .config import Settings
 from .events import EventSink
+from .semantic import SemanticRouter
 
 CONFIDENCE_THRESHOLD = 0.6
 
@@ -100,10 +101,16 @@ class Router:
         model_client: ModelClient,
         settings: Settings,
         sink: EventSink | None = None,
+        *,
+        semantic_router: SemanticRouter | None = None,
     ) -> None:
         self._model_client = model_client
         self._settings = settings
         self._sink = sink
+        if settings.semantic_routing:
+            self._semantic: SemanticRouter | None = semantic_router or SemanticRouter()
+        else:
+            self._semantic = None
 
     async def route(self, goal: str) -> Routed:
         started = time.perf_counter()
@@ -117,7 +124,17 @@ class Router:
                 rule_id=matched.rule_id,
             )
         else:
-            route = await self._classify(goal)
+            decision = self._semantic.match(goal) if self._semantic is not None else None
+            if decision is not None:
+                route = Route(
+                    branch=decision.branch,
+                    task_type=decision.task_type,
+                    method="semantic",
+                    confidence=decision.confidence,
+                    rule_id=f"prototype:{decision.prototype_id}",
+                )
+            else:
+                route = await self._classify(goal)
         latency_ms = round((time.perf_counter() - started) * 1000, 2)
         if self._sink is not None:
             self._sink.emit(
