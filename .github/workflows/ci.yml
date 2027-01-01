@@ -47,6 +47,6 @@ jobs:
           curl -sf "http://127.0.0.1:${COMPOSE_COMMERCE_PORT}/policy" | grep -q v3
           just demo | tee /tmp/demo.out
           grep -q "Stop:" /tmp/demo.out
-          grep -q "Turn 1:" /tmp/demo.out
+          grep -q "Checking your order" /tmp/demo.out
           docker compose -f infra/docker/compose.yaml ps
           docker compose -f infra/docker/compose.yaml down -v
