@@ -3,6 +3,7 @@ export RAS_DB_PATH := env_var_or_default("RAS_DB_PATH", "data/reliable.db")
 export RAS_TRACE_DIR := env_var_or_default("RAS_TRACE_DIR", "data/traces")
 export RAS_COMMERCE_DB := env_var_or_default("RAS_COMMERCE_DB", "data/commerce.db")
 trace_dir := env_var_or_default("RAS_TRACE_DIR", "data/traces")
+commerce_port := env_var_or_default("COMPOSE_COMMERCE_PORT", "8001")
 
 bootstrap:
     uv sync --all-packages
@@ -27,7 +28,7 @@ down:
     docker compose -f infra/docker/compose.yaml down -v
 
 demo:
-    uv run --project "{{justfile_directory()}}" python scripts/demo.py
+    uv run --project "{{justfile_directory()}}" python scripts/demo.py --commerce-port "{{commerce_port}}"
 
 test:
     uv run pytest

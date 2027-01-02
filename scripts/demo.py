@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import os
 import subprocess
 import time
 import urllib.error
@@ -152,7 +151,7 @@ def main() -> None:
     parser.add_argument(
         "--commerce-port",
         type=int,
-        default=int(os.environ.get("COMPOSE_COMMERCE_PORT", "8001")),
+        default=8001,
         help="host port mapped to the commerce-mock health endpoint",
     )
     args = parser.parse_args()
